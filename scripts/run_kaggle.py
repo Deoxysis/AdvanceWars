@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Dict, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
+
+import torch
+from aw_rl import ModelConfig, TrainConfig, Trainer
+
+
+STAGE_PRESETS: Dict[str, dict] = {
+    # Stage 1: Micro-map tactics bootcamp (8x8 & 10x10, Andy vs Andy, strong shaping -> mild)
+    # Target: >90% win rate vs GreedyBot (~1-2 Kaggle sessions)
+    "stage1": {
+        "map_stage": 1,
+        "co_mode": "andy",
+        "days_limit": 25,
+        "num_envs": 64,
+        "steps_per_env": 256,
+        "self_frac": 0.50,
+        "pfsp_frac": 0.25,
+        "greedy_frac": 0.25,
+        "total_updates": 800,
+        "lr": 3e-4,
+        "min_lr": 1.5e-4,
+        "ent_coef": 0.015,
+        "ent_coef_end": 0.008,
+        "shaping_alpha_start": 1.0,
+        "shaping_alpha_end": 0.25,
+        "league_save_every": 20,
+        "eval_every": 25,
+        "eval_games": 12,
+    },
+    # Stage 2: Macro economy & map pool (8x8..14x14 incl. Silo Valley, 6 core COs, decaying shaping)
+    # Target: strong multi-map macro & power timing (~2 Kaggle sessions)
+    "stage2": {
+        "map_stage": 2,
+        "co_mode": "core",
+        "days_limit": 35,
+        "num_envs": 64,
+        "steps_per_env": 256,
+        "self_frac": 0.50,
+        "pfsp_frac": 0.375,
+        "greedy_frac": 0.125,
+        "total_updates": 1200,
+        "lr": 2e-4,
+        "min_lr": 8e-5,
+        "ent_coef": 0.010,
+        "ent_coef_end": 0.005,
+        "shaping_alpha_start": 0.25,
+        "shaping_alpha_end": 0.05,
+        "league_save_every": 25,
+        "eval_every": 30,
+        "eval_games": 14,
+    },
+    # Stage 3: Full 28-CO league & 7-map pool (incl. Naval & Lab-as-HQ), pure terminal win/loss
+    # Target: harden counterplay across all 28 COs via PFSP (~3-4+ Kaggle sessions)
+    "stage3": {
+        "map_stage": 3,
+        "co_mode": "all_28",
+        "days_limit": 40,
+        "num_envs": 64,
+        "steps_per_env": 256,
+        "self_frac": 0.4375,
+        "pfsp_frac": 0.50,
+        "greedy_frac": 0.0625,
+        "total_updates": 2000,
+        "lr": 1.5e-4,
+        "min_lr": 3e-5,
+        "ent_coef": 0.008,
+        "ent_coef_end": 0.003,
+        "shaping_alpha_start": 0.05,
+        "shaping_alpha_end": 0.0,
+        "league_save_every": 25,
+        "eval_every": 40,
+        "eval_games": 16,
+    },
+}
+
+
+def detect_kaggle() -> bool:
+    return Path("/kaggle/working").exists()
+
+
+def find_latest_checkpoint(save_dir: Path) -> Optional[Path]:
+    local = save_dir / "latest.pt"
+    if local.exists():
+        return local
+    kaggle_in = Path("/kaggle/input")
+    if kaggle_in.exists():
+        matches = sorted(kaggle_in.glob("**/latest.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if matches:
+            return matches[0]
+    return None
+
+
+def peek_model_cfg(ckpt_path: Path) -> ModelConfig:
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    return ModelConfig.from_dict(ckpt["model_cfg"])
+
+
+def parse_args() -> argparse.Namespace:
+    on_kaggle = detect_kaggle()
+    default_save = "/kaggle/working/aw_run" if on_kaggle else "runs/aw_ppo"
+    default_wall = 660.0 if on_kaggle else 0.0  # 11h clean stop on Kaggle's 12h GPU cap
+
+    p = argparse.ArgumentParser(description="Chained 3-stage brute-force Advance Wars RL trainer")
+    p.add_argument("--stage", choices=list(STAGE_PRESETS.keys()), default="stage1", help="Curriculum stage preset")
+    p.add_argument("--save-dir", type=str, default=default_save, help="Output directory for checkpoints/replays")
+    p.add_argument(
+        "--resume",
+        type=str,
+        default="auto",
+        help="Path to latest.pt to resume exact stage, 'auto' (checks save-dir & /kaggle/input), or 'none'",
+    )
+    p.add_argument(
+        "--transfer",
+        type=str,
+        default="",
+        help="Path to previous stage's best.pt/latest.pt to transfer weights into a fresh stage & league",
+    )
+    p.add_argument("--updates", type=int, default=0, help="Override total_updates for this stage")
+    p.add_argument("--num-envs", type=int, default=0, help="Override parallel VecEnv count")
+    p.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 4), help="OpenMP threads for VecEnv")
+    p.add_argument("--capture-limit", type=int, default=0, help="Optional AWBW capture limit (0=disabled)")
+    p.add_argument("--max-wall-minutes", type=float, default=default_wall, help="Clean stop before session timeout")
+    p.add_argument("--checkpoint-every-min", type=float, default=25.0, help="Minutes between latest.pt saves")
+    p.add_argument("--channels", type=int, default=128, help="ResNet width (only used on fresh init)")
+    p.add_argument("--res-blocks", type=int, default=6, help="FiLM ResBlock count (only used on fresh init)")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--smoke", action="store_true", help="Fast 2-update local sanity check")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    preset = dict(STAGE_PRESETS[args.stage])
+    preset["save_dir"] = args.save_dir
+    preset["num_threads"] = args.threads
+    preset["capture_limit"] = args.capture_limit
+    preset["max_wall_minutes"] = args.max_wall_minutes
+    preset["checkpoint_every_min"] = args.checkpoint_every_min
+    preset["seed"] = args.seed
+
+    if args.updates > 0:
+        preset["total_updates"] = args.updates
+    if args.num_envs > 0:
+        preset["num_envs"] = args.num_envs
+
+    mcfg = ModelConfig(channels=args.channels, num_res_blocks=args.res_blocks)
+    if args.smoke:
+        preset.update(
+            num_envs=8,
+            steps_per_env=32,
+            total_updates=2,
+            ppo_epochs=1,
+            minibatch_size=64,
+            league_save_every=1,
+            eval_every=2,
+            eval_games=2,
+            max_wall_minutes=0.0,
+        )
+        mcfg = ModelConfig(channels=64, num_res_blocks=2, cond_dim=64)
+
+    save_dir = Path(args.save_dir)
+    resume_path: Optional[Path] = None
+    transfer_path: Optional[Path] = Path(args.transfer) if args.transfer else None
+
+    if transfer_path is not None:
+        if not transfer_path.exists():
+            raise FileNotFoundError(f"--transfer checkpoint not found: {transfer_path}")
+        mcfg = peek_model_cfg(transfer_path)
+    elif args.resume != "none":
+        if args.resume == "auto":
+            resume_path = find_latest_checkpoint(save_dir)
+        else:
+            resume_path = Path(args.resume)
+            if not resume_path.exists():
+                raise FileNotFoundError(f"--resume checkpoint not found: {resume_path}")
+        if resume_path is not None:
+            mcfg = peek_model_cfg(resume_path)
+
+    tcfg = TrainConfig(**preset)
+    trainer = Trainer(tcfg, mcfg)
+
+    if transfer_path is not None:
+        print(f"[INFO] Transferring model weights from {transfer_path} into fresh {args.stage}...", flush=True)
+        ckpt = torch.load(transfer_path, map_location=trainer.device, weights_only=False)
+        trainer.model.load_state_dict(ckpt["model_state"])
+        # Seed the new stage's PFSP league with the transferred policy as anchor ckpt_000000
+        trainer.league.add_checkpoint(trainer.model, 0)
+        trainer._refresh_active_pfsp()
+    elif resume_path is not None:
+        print(f"[INFO] Resuming {args.stage} from {resume_path}...", flush=True)
+        trainer.load_checkpoint(resume_path, weights_only_transfer=False)
+        print(
+            f"[INFO] Restored update={trainer.update_idx}/{tcfg.total_updates}, "
+            f"steps={trainer.global_steps:,}, league={len(trainer.league)}, "
+            f"best_greedy_wr={trainer.best_greedy_wr:.3f}",
+            flush=True,
+        )
+    else:
+        print(f"[INFO] Starting fresh {args.stage} in {save_dir} on {trainer.device}...", flush=True)
+
+    trainer.train()
+    print(f"[DONE] Saved latest checkpoint to {save_dir / 'latest.pt'}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
