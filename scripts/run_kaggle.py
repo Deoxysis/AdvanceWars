@@ -1,5 +1,4 @@
 from __future__ import annotations
-from aw_rl.train import cleanup_distributed
 
 import argparse
 import os
@@ -13,6 +12,7 @@ if str(ROOT / "python") not in sys.path:
 
 import torch
 from aw_rl import ModelConfig, TrainConfig, Trainer
+from aw_rl.train import cleanup_distributed
 
 
 STAGE_PRESETS: Dict[str, dict] = {
@@ -60,7 +60,7 @@ STAGE_PRESETS: Dict[str, dict] = {
         "eval_every": 30,
         "eval_games": 14,
     },
-    # Stage 3: Full 28-CO league & 7-map pool (incl. Naval & Lab-as-HQ), pure terminal win/loss
+    # Stage 3: Full 28-CO league & full map pool (incl. Naval & Lab-as-HQ), pure terminal win/loss
     # Target: harden counterplay across all 28 COs via PFSP (~3-4+ Kaggle sessions)
     "stage3": {
         "map_stage": 3,
@@ -109,7 +109,9 @@ def peek_model_cfg(ckpt_path: Path) -> ModelConfig:
 def parse_args() -> argparse.Namespace:
     on_kaggle = detect_kaggle()
     default_save = "/kaggle/working/aw_run" if on_kaggle else "runs/aw_ppo"
-    default_wall = 660.0 if on_kaggle else 0.0  # 11h clean stop on Kaggle's 12h GPU cap
+    # 590 min (~9.83h) training loop -> ~9.92-9.98h total billed Kaggle session
+    # after clone/compile/final checkpoint flush, fitting 3 full runs under the 30h weekly quota.
+    default_wall = 590.0 if on_kaggle else 0.0
 
     p = argparse.ArgumentParser(description="Chained 3-stage brute-force Advance Wars RL trainer")
     p.add_argument("--stage", choices=list(STAGE_PRESETS.keys()), default="stage1", help="Curriculum stage preset")
@@ -127,10 +129,10 @@ def parse_args() -> argparse.Namespace:
         help="Path to previous stage's best.pt/latest.pt to transfer weights into a fresh stage & league",
     )
     p.add_argument("--updates", type=int, default=0, help="Override total_updates for this stage")
-    p.add_argument("--num-envs", type=int, default=0, help="Override parallel VecEnv count")
-    p.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 4), help="OpenMP threads for VecEnv")
+    p.add_argument("--num-envs", type=int, default=0, help="Override parallel VecEnv count per rank")
+    p.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 4), help="Total OpenMP threads across ranks")
     p.add_argument("--capture-limit", type=int, default=0, help="Optional AWBW capture limit (0=disabled)")
-    p.add_argument("--max-wall-minutes", type=float, default=default_wall, help="Clean stop before session timeout")
+    p.add_argument("--max-wall-minutes", type=float, default=default_wall, help="Clean stop before quota/timeout")
     p.add_argument("--checkpoint-every-min", type=float, default=25.0, help="Minutes between latest.pt saves")
     p.add_argument("--channels", type=int, default=128, help="ResNet width (only used on fresh init)")
     p.add_argument("--res-blocks", type=int, default=6, help="FiLM ResBlock count (only used on fresh init)")

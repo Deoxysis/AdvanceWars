@@ -89,7 +89,7 @@ class _DDPActionValueWrapper(nn.Module):
 @dataclass
 class TrainConfig:
     # Curriculum & ruleset
-    map_stage: int = 1             # 1=micro, 2=ground/air, 3=full 7-map pool
+    map_stage: int = 1             # 1=micro, 2=ground/air, 3=full map pool
     co_mode: str = "andy"          # 'andy' | 'core' | 'all_28'
     days_limit: int = 35
     capture_limit: int = 0
@@ -136,7 +136,7 @@ class TrainConfig:
     eval_every: int = 20           # Canary eval vs GreedyBot every N updates
     eval_games: int = 12
     checkpoint_every_min: float = 25.0
-    max_wall_minutes: float = 0.0  # >0 for Kaggle auto-stop (e.g. 660 for 11h)
+    max_wall_minutes: float = 0.0  # >0 for Kaggle auto-stop (e.g. 590 for ~9.98h total billed session)
     seed: int = 42
 
     def to_dict(self) -> dict:
