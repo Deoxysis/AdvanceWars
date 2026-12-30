@@ -60,12 +60,17 @@ inline void resupply_owned_units(GameState& st, uint8_t p) {
 }
 
 inline void spawn_sensei_units(GameState& st, uint8_t p, UnitType ut) {
+    int cur_units = st.count_units(p);
     for (int y = 0; y < st.height; ++y) {
         for (int x = 0; x < st.width; ++x) {
+            if (st.units_limit > 0 && cur_units >= st.units_limit) {
+                return;
+            }
             const int i = tile_idx(y, x);
             if (st.terrain[i] == TerrainType::CITY && st.tile_owner[i] == p && st.units[i].empty()) {
                 // Spawned units have 9 visual HP (90 internal HP) and cannot act same turn
                 st.units[i] = GameState::spawn_unit(ut, p, 90, true);
+                ++cur_units;
             }
         }
     }
@@ -138,6 +143,7 @@ inline void fire_auto_missile(
 } // namespace detail
 
 inline bool can_activate_power(const GameState& st, uint8_t p, bool is_scop) {
+    if (!st.powers_enabled) return false;
     const auto& ps = st.players[p];
     if (ps.power != PowerState::NONE) return false;
     const auto& spec = CO_SPECS[static_cast<size_t>(ps.co)];

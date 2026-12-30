@@ -12,8 +12,8 @@ constexpr int NUM_MOVE_TYPES = 7;
 constexpr int NUM_TERRAINS   = 18;
 constexpr int NUM_WEATHERS   = 3;
 constexpr int NUM_COS        = 28;
-constexpr int MAX_MAP_H      = 20;
-constexpr int MAX_MAP_W      = 20;
+constexpr int MAX_MAP_H      = 36; // Compile-time storage ceiling (36x36); runtime obs canvas is dynamic (obs_h x obs_w)
+constexpr int MAX_MAP_W      = 36;
 constexpr int MAX_HP         = 100; // Internal HP in [1..100]; visual HP = ceil(hp / 10)
 constexpr uint8_t IMPASSABLE = 99;
 

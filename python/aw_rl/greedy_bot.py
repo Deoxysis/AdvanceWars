@@ -5,9 +5,16 @@ import aw_sim
 
 from .maps import TERRAIN, UNIT
 
-MAX_W = aw_sim.MAX_MAP_W  # 20
+_MAX_TILES = aw_sim.MAX_MAP_H * aw_sim.MAX_MAP_W
+_OFF_COP          = getattr(aw_sim, "OFF_COP",          aw_sim.ACT_COP          - _MAX_TILES)
+_OFF_SCOP         = getattr(aw_sim, "OFF_SCOP",         aw_sim.ACT_SCOP         - _MAX_TILES)
+_OFF_END_TURN     = getattr(aw_sim, "OFF_END_TURN",     aw_sim.ACT_END_TURN     - _MAX_TILES)
+_OFF_UNLOAD0_BASE = getattr(aw_sim, "OFF_UNLOAD0_BASE", aw_sim.ORD_UNLOAD0_BASE - _MAX_TILES)
+_OFF_WAIT         = getattr(aw_sim, "OFF_WAIT",         aw_sim.ORD_WAIT         - _MAX_TILES)
+_OFF_CAPTURE      = getattr(aw_sim, "OFF_CAPTURE",      aw_sim.ORD_CAPTURE      - _MAX_TILES)
+_OFF_SUPPLY       = getattr(aw_sim, "OFF_SUPPLY",       aw_sim.ORD_SUPPLY       - _MAX_TILES)
+_OFF_LAUNCH_SILO  = getattr(aw_sim, "OFF_LAUNCH_SILO",  aw_sim.ORD_LAUNCH_SILO  - _MAX_TILES)
 
-# Approximate base values (thousands of G) for fast trade evaluation
 _UNIT_VAL = np.array([
     1.0, 3.0, 4.0, 7.0, 16.0, 22.0, 28.0, 5.0, 6.0, 15.0, 8.0, 12.0,
     20.0, 22.0, 9.0, 5.0, 28.0, 18.0, 12.0, 20.0, 7.5, 30.0
@@ -33,7 +40,7 @@ _PROP_PRIORITY = {
 
 class GreedyBot:
     """Fast deterministic heuristic bot operating purely on ego-centric observations.
-    Works seamlessly on both AdvanceWarsEnv.observe() and VecEnv.observe_batch() slices.
+    Size-agnostic: adapts automatically to any runtime (H, W) observation canvas.
     """
 
     def __init__(self, seed: int = 0, noise: float = 0.05):
@@ -42,11 +49,11 @@ class GreedyBot:
 
     def act(
         self,
-        obs: np.ndarray,       # (62, 20, 20)
-        gfeat: np.ndarray,     # (48,)
+        obs: np.ndarray,       # (62, H, W)
+        gfeat: np.ndarray,     # (58,)
         co_ids: np.ndarray,    # (2,)
         phase: int,
-        mask: np.ndarray,      # (417,)
+        mask: np.ndarray,      # (H*W + 17,)
     ) -> int:
         legal = np.flatnonzero(mask)
         if len(legal) == 1:
@@ -85,15 +92,20 @@ class GreedyBot:
         return int(np.argmax(obs[1:19, y, x]))
 
     def _phase_select_actor(self, obs: np.ndarray, gfeat: np.ndarray, mask: np.ndarray, legal: np.ndarray) -> int:
-        # Fire SCOP immediately; fire COP unless already close to SCOP (>= 75% meter)
-        if mask[aw_sim.ACT_SCOP]:
-            return int(aw_sim.ACT_SCOP)
-        if mask[aw_sim.ACT_COP] and gfeat[1] < 0.75:
-            return int(aw_sim.ACT_COP)
+        h, w = obs.shape[1], obs.shape[2]
+        num_tiles = h * w
+        act_cop = num_tiles + _OFF_COP
+        act_scop = num_tiles + _OFF_SCOP
+        act_end_turn = num_tiles + _OFF_END_TURN
 
-        tile_acts = legal[legal < 400]
+        if mask[act_scop]:
+            return int(act_scop)
+        if mask[act_cop] and gfeat[1] < 0.75:
+            return int(act_cop)
+
+        tile_acts = legal[legal < num_tiles]
         if len(tile_acts) == 0:
-            return int(aw_sim.ACT_END_TURN)
+            return int(act_end_turn)
 
         enemy_ys, enemy_xs = np.where(obs[47] > 0.5)
         has_enemies = len(enemy_ys) > 0
@@ -101,22 +113,19 @@ class GreedyBot:
         best_act = int(tile_acts[0])
         best_score = -1e9
         for a in tile_acts:
-            y, x = divmod(int(a), MAX_W)
+            y, x = divmod(int(a), w)
             is_unit = obs[46, y, x] > 0.5
             if is_unit:
                 ut = self._unit_type_at(obs, y, x)
                 score = 5.0
-                # Highest priority: finish ongoing captures or capture unowned properties
                 if ut in _FOOT_TYPES and (obs[19, y, x] > 0.5 or obs[21, y, x] > 0.5):
                     score += 12.0 + 10.0 * float(obs[22, y, x])
                 elif ut not in _FOOT_TYPES:
-                    # Act with combat units before transports/buildings
                     score += 4.0 + 0.1 * float(_UNIT_VAL[ut])
                     if has_enemies:
                         dmin = int(np.min(np.abs(enemy_ys - y) + np.abs(enemy_xs - x)))
                         score += max(0.0, 6.0 - 0.5 * dmin)
             else:
-                # Open production facility: build after moving units off/around factories
                 score = 1.0
             score += float(self.rng.uniform(0.0, self.noise))
             if score > best_score:
@@ -139,14 +148,12 @@ class GreedyBot:
             + opp_counts[UNIT["NEOTANK"]] + opp_counts[UNIT["MEGA_TANK"]]
         )
 
-        # Keep a healthy infantry core early for capturing & walling
         want_inf = my_foot < max(3.0, my_bases * 1.8) or (total_my >= 4 and my_foot / max(1.0, total_my) < 0.35)
         legal_set = set(int(u) for u in legal)
 
         if want_inf and UNIT["INFANTRY"] in legal_set:
             return UNIT["INFANTRY"]
 
-        # Weighted tactical preference table
         weights = {
             UNIT["MD_TANK"]: 9.5 if opp_armor >= 2 else 7.5,
             UNIT["NEOTANK"]: 9.2,
@@ -176,9 +183,10 @@ class GreedyBot:
         return best_u
 
     def _phase_select_dest(self, obs: np.ndarray, legal: np.ndarray) -> int:
+        _, w = obs.shape[1], obs.shape[2]
         sel_ys, sel_xs = np.where(obs[54] > 0.5)
         sy, sx = int(sel_ys[0]), int(sel_xs[0])
-        src_idx = sy * MAX_W + sx
+        src_idx = sy * w + sx
         ut = self._unit_type_at(obs, sy, sx)
         my_hp = float(obs[48, sy, sx])
 
@@ -186,11 +194,9 @@ class GreedyBot:
         unowned_mask = (obs[19] > 0.5) | (obs[21] > 0.5)
         prop_ys, prop_xs = np.where(unowned_mask)
 
-        # Enemy HQ / Lab anchor
         ehq_mask = (obs[21] > 0.5) & ((obs[1 + TERRAIN["HQ"]] > 0.5) | (obs[1 + TERRAIN["LAB"]] > 0.5))
         ehq_ys, ehq_xs = np.where(ehq_mask)
 
-        # Avoid clogging own open production facilities
         my_prod_mask = (obs[20] > 0.5) & (
             (obs[1 + TERRAIN["BASE"]] > 0.5)
             | (obs[1 + TERRAIN["AIRPORT"]] > 0.5)
@@ -204,32 +210,32 @@ class GreedyBot:
         best_score = -1e9
 
         for d in legal:
-            y, x = divmod(int(d), MAX_W)
+            y, x = divmod(int(d), w)
             score = 0.0
 
-            # Friendly unit on dst -> LOAD or JOIN; only join if badly hurt
             if d != src_idx and obs[46, y, x] > 0.5:
-                score -= 15.0 if my_hp > 0.45 else -2.0
+                # Encourage join-capping when target unit is actively capturing and hurt!
+                if is_foot and obs[22, y, x] > 0.0 and obs[48, y, x] < 0.75:
+                    score += 10.0
+                else:
+                    score -= 15.0 if my_hp > 0.45 else -2.0
                 score += float(self.rng.uniform(0.0, self.noise))
                 if score > best_score:
                     best_score, best_dst = score, int(d)
                 continue
 
             terr = self._terrain_at(obs, y, x)
-            # Defensive cover bonus (non-air)
             if ut not in _AIR_TYPES:
                 score += 0.35 * float(_DEF_STARS[terr])
 
-            # Penalty for sitting on own factory/airport/port at healthy HP
             if my_prod_mask[y, x] and my_hp > 0.6:
                 score -= 4.5
 
             if is_foot:
-                # Huge reward for stepping onto an unowned property
                 if unowned_mask[y, x]:
                     score += 18.0 + _PROP_PRIORITY.get(terr, 4.0)
                     if d == src_idx and obs[22, y, x] > 0.0:
-                        score += 12.0  # Finish ongoing capture!
+                        score += 12.0
                 elif len(prop_ys) > 0:
                     dists = np.abs(prop_ys - y) + np.abs(prop_xs - x)
                     score -= 1.6 * float(np.min(dists))
@@ -241,26 +247,22 @@ class GreedyBot:
                     dists = np.abs(enemy_ys - y) + np.abs(enemy_xs - x)
                     dmin = int(np.min(dists))
                     if is_ind:
-                        # Indirects love staying put if an enemy is in range 2..5
                         if d == src_idx and 2 <= dmin <= 5:
                             score += 16.0
                         else:
-                            # Position at ~3 tiles from enemies
                             score -= 1.2 * abs(dmin - 3)
                     else:
                         if dmin == 1:
-                            # Adjacent to an enemy -> check if at least one favorable target
                             adj_idx = np.where(dists == 1)[0]
                             best_t = 0.0
                             for k in adj_idx:
                                 ey, ex = int(enemy_ys[k]), int(enemy_xs[k])
                                 eut = self._unit_type_at(obs, ey, ex)
                                 ehp = float(obs[48, ey, ex])
-                                # Prefer attacking softer/hurt/valuable units
                                 ratio = (_UNIT_VAL[eut] + 2.0) / (_UNIT_VAL[ut] + 2.0)
                                 val = 5.0 * my_hp * (1.2 - 0.4 * ehp) * min(2.0, ratio)
                                 if obs[22, ey, ex] > 0.0:
-                                    val += 6.0  # Interrupt enemy capture!
+                                    val += 6.0
                                 best_t = max(best_t, val)
                             score += 4.0 + best_t
                         else:
@@ -277,48 +279,53 @@ class GreedyBot:
         return best_dst
 
     def _phase_select_order(self, obs: np.ndarray, mask: np.ndarray, legal: np.ndarray) -> int:
-        # 1. Capture always wins when standing on an unowned property
-        if mask[aw_sim.ORD_CAPTURE]:
-            return int(aw_sim.ORD_CAPTURE)
+        h, w = obs.shape[1], obs.shape[2]
+        num_tiles = h * w
+        ord_unload0 = num_tiles + _OFF_UNLOAD0_BASE
+        ord_wait = num_tiles + _OFF_WAIT
+        ord_capture = num_tiles + _OFF_CAPTURE
+        ord_supply = num_tiles + _OFF_SUPPLY
+        ord_launch_silo = num_tiles + _OFF_LAUNCH_SILO
 
-        # 2. Silo launch if enemies exist
-        if mask[aw_sim.ORD_LAUNCH_SILO] and (obs[47] > 0.5).any():
-            return int(aw_sim.ORD_LAUNCH_SILO)
+        if mask[ord_capture]:
+            return int(ord_capture)
 
-        # 3. Best attack target
-        atk_acts = legal[legal < 400]
+        if mask[ord_launch_silo] and (obs[47] > 0.5).any():
+            return int(ord_launch_silo)
+
+        atk_acts = legal[legal < num_tiles]
         if len(atk_acts) > 0:
             best_a = int(atk_acts[0])
             best_s = -1e9
             for a in atk_acts:
-                ty, tx = divmod(int(a), MAX_W)
+                ty, tx = divmod(int(a), w)
                 eut = self._unit_type_at(obs, ty, tx)
                 ehp = float(obs[48, ty, tx])
                 s = float(_UNIT_VAL[eut]) * (1.4 - 0.5 * ehp)
                 if obs[22, ty, tx] > 0.0:
-                    s += 15.0  # Always interrupt enemy captures
+                    s += 15.0
                 if ehp <= 0.4:
-                    s += 5.0   # Confirm kills
+                    s += 5.0
                 s += float(self.rng.uniform(0.0, self.noise))
                 if s > best_s:
                     best_s = s
                     best_a = int(a)
             return best_a
 
-        # 4. Unload / Repair / Supply
         for a in legal:
             ai = int(a)
-            if aw_sim.ORD_UNLOAD0_BASE <= ai < aw_sim.ORD_WAIT:
+            if ord_unload0 <= ai < ord_wait:
                 return ai
-        if mask[aw_sim.ORD_SUPPLY]:
-            return int(aw_sim.ORD_SUPPLY)
-        if mask[aw_sim.ORD_WAIT]:
-            return int(aw_sim.ORD_WAIT)
+        if mask[ord_supply]:
+            return int(ord_supply)
+        if mask[ord_wait]:
+            return int(ord_wait)
         return int(legal[0])
 
     def _phase_silo_target(self, obs: np.ndarray, legal: np.ndarray) -> int:
-        enemy_val = np.zeros((20, 20), dtype=np.float32)
-        my_val = np.zeros((20, 20), dtype=np.float32)
+        h, w = obs.shape[1], obs.shape[2]
+        enemy_val = np.zeros((h, w), dtype=np.float32)
+        my_val = np.zeros((h, w), dtype=np.float32)
         for u in range(aw_sim.NUM_UNITS):
             enemy_val += obs[24 + u] * obs[47] * _UNIT_VAL[u]
             my_val += obs[24 + u] * obs[46] * _UNIT_VAL[u]
@@ -326,14 +333,14 @@ class GreedyBot:
         best_a = int(legal[0])
         best_s = -1e9
         for a in legal:
-            cy, cx = divmod(int(a), MAX_W)
+            cy, cx = divmod(int(a), w)
             s = 0.0
             for dy in range(-2, 3):
                 for dx in range(-2, 3):
                     if abs(dy) + abs(dx) > 2:
                         continue
                     ny, nx = cy + dy, cx + dx
-                    if 0 <= ny < 20 and 0 <= nx < 20:
+                    if 0 <= ny < h and 0 <= nx < w:
                         s += float(enemy_val[ny, nx]) - 1.2 * float(my_val[ny, nx])
             if s > best_s:
                 best_s = s

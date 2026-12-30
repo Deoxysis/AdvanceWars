@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -23,10 +24,14 @@ from aw_rl import (
     render_ascii,
     save_html_replay,
 )
-from aw_rl.maps import BUILTIN_MAPS
+from aw_rl.maps import BUILTIN_MAPS, load_awbw_json
 
-MAX_W = aw_sim.MAX_MAP_W
 DIR_NAMES = ["N", "S", "E", "W"]
+WEATHER_MAP = {
+    "clear": aw_sim.WEATHER_CLEAR,
+    "rain": aw_sim.WEATHER_RAIN,
+    "snow": aw_sim.WEATHER_SNOW,
+}
 REASON_NAMES = [
     "Ongoing", "Rout", "HQ Capture", "Lab Loss", "Capture Limit",
     "Days Limit (Properties)", "Days Limit (Draw)", "Resign", "Mutual Draw",
@@ -55,14 +60,20 @@ def load_bot_model(ckpt_path: Path, device: torch.device) -> AdvanceWarsNet:
 
 
 def describe_action(env: aw_sim.AdvanceWarsEnv, phase: int, action: int, co_id: int, gfeat: np.ndarray) -> str:
+    obs_w = env.obs_w
+    ot = env.obs_tiles
+    act_cop = ot + aw_sim.OFF_COP
+    act_scop = ot + aw_sim.OFF_SCOP
+    act_end_turn = ot + aw_sim.OFF_END_TURN
+
     if phase == 0:
-        if action == aw_sim.ACT_COP:
+        if action == act_cop:
             return "ACTIVATE CO POWER (COP)"
-        if action == aw_sim.ACT_SCOP:
+        if action == act_scop:
             return "ACTIVATE SUPER CO POWER (SCOP)"
-        if action == aw_sim.ACT_END_TURN:
+        if action == act_end_turn:
             return "END TURN"
-        y, x = divmod(action, MAX_W)
+        y, x = divmod(action, obs_w)
         u = env.unit_at(y, x)
         if u["type"] >= 0:
             vhp = (u["hp"] + 9) // 10
@@ -75,7 +86,7 @@ def describe_action(env: aw_sim.AdvanceWarsEnv, phase: int, action: int, co_id: 
         return f"Build {aw_sim.unit_name(action)} ({cost}G)"
 
     if phase == 2:
-        y, x = divmod(action, MAX_W)
+        y, x = divmod(action, obs_w)
         u = env.unit_at(y, x)
         t = env.tile_at(y, x)
         tag = ""
@@ -86,27 +97,28 @@ def describe_action(env: aw_sim.AdvanceWarsEnv, phase: int, action: int, co_id: 
         return f"Move to ({y},{x}){tag}"
 
     if phase == 3:
-        if action < 400:
-            y, x = divmod(action, MAX_W)
+        if action < ot:
+            y, x = divmod(action, obs_w)
             u = env.unit_at(y, x)
             vhp = (u["hp"] + 9) // 10
             return f"ATTACK ({y},{x}) {aw_sim.unit_name(u['type'])} {vhp}HP"
-        if aw_sim.ORD_UNLOAD0_BASE <= action < aw_sim.ORD_UNLOAD0_BASE + 4:
-            return f"UNLOAD slot 0 {DIR_NAMES[action - aw_sim.ORD_UNLOAD0_BASE]}"
-        if aw_sim.ORD_UNLOAD1_BASE <= action < aw_sim.ORD_UNLOAD1_BASE + 4:
-            return f"UNLOAD slot 1 {DIR_NAMES[action - aw_sim.ORD_UNLOAD1_BASE]}"
-        if aw_sim.ORD_REPAIR_BASE <= action < aw_sim.ORD_REPAIR_BASE + 4:
-            return f"REPAIR {DIR_NAMES[action - aw_sim.ORD_REPAIR_BASE]}"
+        off = action - ot
+        if aw_sim.OFF_UNLOAD0_BASE <= off < aw_sim.OFF_UNLOAD0_BASE + 4:
+            return f"UNLOAD slot 0 {DIR_NAMES[off - aw_sim.OFF_UNLOAD0_BASE]}"
+        if aw_sim.OFF_UNLOAD1_BASE <= off < aw_sim.OFF_UNLOAD1_BASE + 4:
+            return f"UNLOAD slot 1 {DIR_NAMES[off - aw_sim.OFF_UNLOAD1_BASE]}"
+        if aw_sim.OFF_REPAIR_BASE <= off < aw_sim.OFF_REPAIR_BASE + 4:
+            return f"REPAIR {DIR_NAMES[off - aw_sim.OFF_REPAIR_BASE]}"
         mapping = {
-            aw_sim.ORD_WAIT: "WAIT",
-            aw_sim.ORD_CAPTURE: "CAPTURE",
-            aw_sim.ORD_SUPPLY: "SUPPLY",
-            aw_sim.ORD_DIVE_TOGGLE: "DIVE / SURFACE",
-            aw_sim.ORD_LAUNCH_SILO: "LAUNCH SILO",
+            aw_sim.OFF_WAIT: "WAIT",
+            aw_sim.OFF_CAPTURE: "CAPTURE",
+            aw_sim.OFF_SUPPLY: "SUPPLY",
+            aw_sim.OFF_DIVE_TOGGLE: "DIVE / SURFACE",
+            aw_sim.OFF_LAUNCH_SILO: "LAUNCH SILO",
         }
-        return mapping.get(action, f"Order {action}")
+        return mapping.get(off, f"Order {action}")
 
-    y, x = divmod(action, MAX_W)
+    y, x = divmod(action, obs_w)
     return f"SILO IMPACT ({y},{x})"
 
 
@@ -118,12 +130,13 @@ def prompt_human_action(
     gfeat: np.ndarray,
 ) -> Tuple[str, int]:
     """Returns ('action', action_id), ('resign', 0), or ('draw', 0)."""
+    obs_w = env.obs_w
+    ot = env.obs_tiles
     legal = [int(a) for a in np.flatnonzero(mask)]
     legal_set = set(legal)
     phase_names = ["SELECT ACTOR / BUILD / POWER", "BUILD UNIT", "SELECT DESTINATION", "SELECT ORDER", "SILO TARGET"]
     print(f"\n--- Phase {phase}: {phase_names[phase]} (CO charge {gfeat[1]*100:.0f}% of SCOP) ---")
 
-    # For Phase 4 (silo target = any tile on map), ask directly for coordinates instead of printing 200+ lines
     if phase == 4:
         print("Enter silo target coordinates as 'y x' (or 'resign' / 'draw'):")
     else:
@@ -139,35 +152,32 @@ def prompt_human_action(
         if raw == "draw":
             return "draw", 0
 
-        # Direct keyword shortcuts
         if phase == 0:
-            if raw in ("end", "e") and aw_sim.ACT_END_TURN in legal_set:
-                return "action", int(aw_sim.ACT_END_TURN)
-            if raw == "cop" and aw_sim.ACT_COP in legal_set:
-                return "action", int(aw_sim.ACT_COP)
-            if raw == "scop" and aw_sim.ACT_SCOP in legal_set:
-                return "action", int(aw_sim.ACT_SCOP)
+            if raw in ("end", "e") and (ot + aw_sim.OFF_END_TURN) in legal_set:
+                return "action", int(ot + aw_sim.OFF_END_TURN)
+            if raw == "cop" and (ot + aw_sim.OFF_COP) in legal_set:
+                return "action", int(ot + aw_sim.OFF_COP)
+            if raw == "scop" and (ot + aw_sim.OFF_SCOP) in legal_set:
+                return "action", int(ot + aw_sim.OFF_SCOP)
         elif phase == 3:
-            if raw in ("wait", "w") and aw_sim.ORD_WAIT in legal_set:
-                return "action", int(aw_sim.ORD_WAIT)
-            if raw in ("cap", "capture", "c") and aw_sim.ORD_CAPTURE in legal_set:
-                return "action", int(aw_sim.ORD_CAPTURE)
-            if raw == "supply" and aw_sim.ORD_SUPPLY in legal_set:
-                return "action", int(aw_sim.ORD_SUPPLY)
-            if raw == "silo" and aw_sim.ORD_LAUNCH_SILO in legal_set:
-                return "action", int(aw_sim.ORD_LAUNCH_SILO)
+            if raw in ("wait", "w") and (ot + aw_sim.OFF_WAIT) in legal_set:
+                return "action", int(ot + aw_sim.OFF_WAIT)
+            if raw in ("cap", "capture", "c") and (ot + aw_sim.OFF_CAPTURE) in legal_set:
+                return "action", int(ot + aw_sim.OFF_CAPTURE)
+            if raw == "supply" and (ot + aw_sim.OFF_SUPPLY) in legal_set:
+                return "action", int(ot + aw_sim.OFF_SUPPLY)
+            if raw == "silo" and (ot + aw_sim.OFF_LAUNCH_SILO) in legal_set:
+                return "action", int(ot + aw_sim.OFF_LAUNCH_SILO)
 
-        # Coordinate entry "y x" or "y,x"
         parts = raw.replace(",", " ").split()
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             y, x = int(parts[0]), int(parts[1])
-            tid = y * MAX_W + x
+            tid = y * obs_w + x
             if tid in legal_set:
                 return "action", tid
             print(f"  Tile ({y},{x}) is not a legal choice in this phase.")
             continue
 
-        # Menu index entry
         if phase != 4 and raw.isdigit():
             idx = int(raw)
             if 0 <= idx < len(legal):
@@ -202,6 +212,27 @@ def bot_choose_action(
         return int(act_t.item()), float(val_t.item())
 
 
+def _load_live_awbw_map(maps_id: int):
+    """Fetches a live AWBW map by ID on demand for challenger matches."""
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    import fetch_awbw_maps as fam
+
+    tt = fam.fetch_terrain_table(delay=0.2)
+    entry, status = fam.fetch_and_validate_map(
+        maps_id=maps_id,
+        max_width=aw_sim.MAX_MAP_W,
+        max_height=aw_sim.MAX_MAP_H,
+        require_standard=False,
+        require_live_play=False,
+        terrain_table=tt,
+        delay=0.2,
+    )
+    if entry is None:
+        raise RuntimeError(f"Could not load AWBW map #{maps_id}: {status}")
+    return load_awbw_json(entry, extra_prop_table=tt)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Play Advance Wars against your trained NN or GreedyBot")
     p.add_argument("--checkpoint", type=str, default="", help="Path to trained .pt checkpoint (omit to play GreedyBot)")
@@ -209,13 +240,20 @@ def parse_args() -> argparse.Namespace:
         "--map",
         type=str,
         default="micro_8x8",
-        help=f"Built-in map name ({', '.join(BUILTIN_MAPS.keys())}) or path to AWBW .csv file",
+        help=f"Map name ({', '.join(BUILTIN_MAPS.keys())}, or loaded AWBW map), or path to .csv / .json file",
     )
+    p.add_argument("--awbw-id", type=int, default=0, help="Fetch & play any AWBW map ID directly from awbw.amarriner.com")
     p.add_argument("--my-co", type=str, default="Andy", help="Your CO name or ID (0..27)")
     p.add_argument("--bot-co", type=str, default="Andy", help="Bot CO name or ID (0..27)")
     p.add_argument("--side", type=int, choices=[0, 1], default=0, help="Play as P0 (first) or P1 (second)")
+    # Dynamic challenger match settings
     p.add_argument("--days-limit", type=int, default=40, help="Days limit (0 = unlimited)")
     p.add_argument("--capture-limit", type=int, default=0, help="Capture limit (0 = disabled)")
+    p.add_argument("--starting-funds", type=int, default=-1, help="Override starting funds (-1 = map default)")
+    p.add_argument("--income-base", type=int, default=1000, help="Funds per property (default: 1000)")
+    p.add_argument("--units-limit", type=int, default=0, help="Per-player unit cap (0 = unlimited)")
+    p.add_argument("--no-powers", action="store_true", help="Disable CO Powers / Super CO Powers")
+    p.add_argument("--weather", choices=["clear", "rain", "snow"], default="clear", help="Base match weather")
     p.add_argument("--stochastic", action="store_true", help="Sample from NN policy instead of argmax")
     p.add_argument("--replay-out", type=str, default="", help="Output HTML replay path (auto-named if empty)")
     p.add_argument("--bot-vs-bot", action="store_true", help="Run automated Bot vs GreedyBot demo (no stdin)")
@@ -226,11 +264,19 @@ def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    map_path = Path(args.map)
-    if map_path.exists() and map_path.is_file():
-        spec = load_awbw_csv(map_path.read_text(encoding="utf-8"), name=map_path.stem)
+    if args.awbw_id > 0:
+        spec = _load_live_awbw_map(args.awbw_id)
     else:
-        spec = get_map(args.map)
+        map_path = Path(args.map)
+        if map_path.exists() and map_path.is_file():
+            if map_path.suffix.lower() == ".json":
+                payload = json.loads(map_path.read_text(encoding="utf-8"))
+                entry = payload["maps"][0] if isinstance(payload, dict) and "maps" in payload else payload
+                spec = load_awbw_json(entry)
+            else:
+                spec = load_awbw_csv(map_path.read_text(encoding="utf-8"), name=map_path.stem)
+        else:
+            spec = get_map(args.map)
 
     my_co = resolve_co(args.my_co)
     bot_co = resolve_co(args.bot_co)
@@ -250,15 +296,24 @@ def main() -> None:
     env = aw_sim.AdvanceWarsEnv()
     cfg = aw_sim.EnvConfig()
     cfg.days_limit = args.days_limit
-    cfg.capture_limit = args.capture_limit
-    env.reset(spec.to_cpp(), co0, co1, cfg)
+    cfg.capture_limit = args.capture_limit if args.capture_limit > 0 else spec.capture_limit
+    cfg.income_base = args.income_base
+    cfg.starting_funds = args.starting_funds
+    cfg.units_limit = args.units_limit
+    cfg.powers_enabled = not args.no_powers
+    cfg.base_weather = WEATHER_MAP[args.weather]
+    # Native-size canvas with zero padding!
+    env.reset(spec.to_cpp(), co0, co1, cfg, fit_obs=True)
 
     rec = ReplayRecorder(spec.height, spec.width, co0, co1)
     rec.record(env, "Match Start")
 
+    start_f = cfg.starting_funds if cfg.starting_funds >= 0 else spec.initial_funds
     print(
         f"\n=== Advance Wars Match ===\n"
-        f"Map: {spec.name} ({spec.height}x{spec.width}) | Days Limit: {args.days_limit} | Capture Limit: {args.capture_limit}\n"
+        f"Map: {spec.name} ({spec.height}x{spec.width}) | Days: {cfg.days_limit} | CapLimit: {cfg.capture_limit} | "
+        f"Funds: {start_f}+{cfg.income_base}/prop | UnitsCap: {cfg.units_limit} | "
+        f"Powers: {'ON' if cfg.powers_enabled else 'OFF'} | Weather: {args.weather.upper()}\n"
         f"P0: {aw_sim.co_name(co0)} ({'You' if args.side == 0 else opp_label}) vs "
         f"P1: {aw_sim.co_name(co1)} ({'You' if args.side == 1 else opp_label})\n"
     )
@@ -267,6 +322,7 @@ def main() -> None:
     bot_turn_log: List[str] = []
     last_bot_val: Optional[float] = None
     steps = 0
+    act_end_turn = env.obs_tiles + aw_sim.OFF_END_TURN
 
     while not env.game_over and steps < 10000:
         obs, gfeat, co_ids, phase, mask = env.observe()
@@ -295,7 +351,6 @@ def main() -> None:
                 break
             if cmd == "draw":
                 env.set_draw(cur, True)
-                # Bot accepts mutual draw only if its latest value estimate is losing (V < -0.15)
                 if last_bot_val is not None and last_bot_val < -0.15:
                     env.set_draw(1 - cur, True)
                     print("Bot accepted your draw offer!")
@@ -310,7 +365,7 @@ def main() -> None:
             )
             if val is not None:
                 last_bot_val = val
-            if phase in (0, 1, 3) and action != aw_sim.ACT_END_TURN:
+            if phase in (0, 1, 3) and action != act_end_turn:
                 bot_turn_log.append(describe_action(env, phase, action, cur_co, gfeat))
 
         prev_p, prev_d = cur, env.day

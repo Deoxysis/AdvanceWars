@@ -16,14 +16,16 @@ from aw_rl.train import cleanup_distributed
 
 
 STAGE_PRESETS: Dict[str, dict] = {
-    # Stage 1: Micro-map tactics bootcamp (8x8 & 10x10, Andy vs Andy, strong shaping -> mild)
-    # Target: >90% win rate vs GreedyBot (~1-2 Kaggle sessions)
+    # Stage 1: Micro-map tactics bootcamp (8x8 & 10x10 -> dynamic 10x10 canvas, Andy vs Andy)
+    # Target: >90% win rate vs GreedyBot (~1 Kaggle T4 x2 session)
     "stage1": {
         "map_stage": 1,
         "co_mode": "andy",
         "days_limit": 25,
+        "randomize_rules": False,
         "num_envs": 64,
         "steps_per_env": 256,
+        "minibatch_size": 256,
         "self_frac": 0.50,
         "pfsp_frac": 0.25,
         "greedy_frac": 0.25,
@@ -38,14 +40,17 @@ STAGE_PRESETS: Dict[str, dict] = {
         "eval_every": 25,
         "eval_games": 12,
     },
-    # Stage 2: Macro economy & map pool (8x8..14x14 incl. Silo Valley, 6 core COs, decaying shaping)
-    # Target: strong multi-map macro & power timing (~2 Kaggle sessions)
+    # Stage 2: Macro economy & medium maps (up to 16x16, 6 core COs, dynamic match-rule randomization)
+    # Target: strong multi-map macro & power timing (~1-2 Kaggle T4 x2 sessions)
     "stage2": {
         "map_stage": 2,
         "co_mode": "core",
         "days_limit": 35,
+        "randomize_rules": True,
+        "variant_rules_prob": 0.25,
         "num_envs": 64,
         "steps_per_env": 256,
+        "minibatch_size": 256,
         "self_frac": 0.50,
         "pfsp_frac": 0.375,
         "greedy_frac": 0.125,
@@ -60,14 +65,17 @@ STAGE_PRESETS: Dict[str, dict] = {
         "eval_every": 30,
         "eval_games": 14,
     },
-    # Stage 3: Full 28-CO league & full map pool (incl. Naval & Lab-as-HQ), pure terminal win/loss
-    # Target: harden counterplay across all 28 COs via PFSP (~3-4+ Kaggle sessions)
+    # Stage 3: Full 28-CO league & full AWBW Live League map pool + dynamic challenger settings
+    # minibatch_size=128 per T4 (=256 effective DDP batch) keeps peak VRAM safe on large (~28x24..36x36) maps
     "stage3": {
         "map_stage": 3,
         "co_mode": "all_28",
-        "days_limit": 40,
+        "days_limit": 45,
+        "randomize_rules": True,
+        "variant_rules_prob": 0.30,
         "num_envs": 64,
         "steps_per_env": 256,
+        "minibatch_size": 128,
         "self_frac": 0.4375,
         "pfsp_frac": 0.50,
         "greedy_frac": 0.0625,
@@ -130,19 +138,32 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--updates", type=int, default=0, help="Override total_updates for this stage")
     p.add_argument("--num-envs", type=int, default=0, help="Override parallel VecEnv count per rank")
+    p.add_argument("--minibatch-size", type=int, default=0, help="Override PPO minibatch_size per rank")
     p.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 4), help="Total OpenMP threads across ranks")
-    p.add_argument("--capture-limit", type=int, default=0, help="Optional AWBW capture limit (0=disabled)")
+    p.add_argument("--capture-limit", type=int, default=0, help="Optional fixed AWBW capture limit (0=auto/randomized)")
+    p.add_argument("--no-randomize-rules", action="store_true", help="Disable match-rule domain randomization")
     p.add_argument("--max-wall-minutes", type=float, default=default_wall, help="Clean stop before quota/timeout")
     p.add_argument("--checkpoint-every-min", type=float, default=25.0, help="Minutes between latest.pt saves")
     p.add_argument("--channels", type=int, default=128, help="ResNet width (only used on fresh init)")
     p.add_argument("--res-blocks", type=int, default=6, help="FiLM ResBlock count (only used on fresh init)")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--allow-cpu", action="store_true", help="Allow CPU execution on Kaggle without failing fast")
     p.add_argument("--smoke", action="store_true", help="Fast 2-update local sanity check")
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+
+    # Guard against accidentally burning Kaggle quota on CPU (or a +cpu torch wheel)
+    if detect_kaggle() and not args.smoke and not args.allow_cpu and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is NOT available on Kaggle (torch="
+            f"{torch.__version__}, cuda={torch.version.cuda}). "
+            "Enable Settings -> Accelerator -> GPU T4 x2 and use Kaggle's CUDA Python "
+            "(avoid running under a +cpu uv venv). Pass --allow-cpu to override."
+        )
+
     preset = dict(STAGE_PRESETS[args.stage])
     preset["save_dir"] = args.save_dir
     preset["num_threads"] = args.threads
@@ -155,6 +176,10 @@ def main() -> None:
         preset["total_updates"] = args.updates
     if args.num_envs > 0:
         preset["num_envs"] = args.num_envs
+    if args.minibatch_size > 0:
+        preset["minibatch_size"] = args.minibatch_size
+    if args.no_randomize_rules:
+        preset["randomize_rules"] = False
 
     mcfg = ModelConfig(channels=args.channels, num_res_blocks=args.res_blocks)
     if args.smoke:

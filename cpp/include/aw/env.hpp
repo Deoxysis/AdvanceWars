@@ -18,7 +18,7 @@
 namespace aw {
 
 struct StepResult {
-    float reward_p0 = 0.0f; // Zero-sum shaping or terminal reward from P0 perspective
+    float reward_p0 = 0.0f;     // Zero-sum shaping or terminal reward from P0 perspective
     float reward_acting = 0.0f; // Reward for the player who just acted
     bool done = false;
     uint8_t acting_player = 0;
@@ -30,25 +30,96 @@ public:
     GameState st;
     EnvConfig cfg;
 
-    // Cached masks for the current micro-step so mask query + step validation stay fast
+    // Runtime observation/action canvas shape (decoupled from MAX_MAP_H x MAX_MAP_W storage)
+    int obs_h = MAX_MAP_H;
+    int obs_w = MAX_MAP_W;
+
+    // Cached internal masks for the current micro-step so mask query + step validation stay fast
     std::array<uint8_t, MAX_TILES> cached_stop{};
     std::array<uint8_t, MAX_TILES> cached_cost{};
     std::array<uint8_t, ACTION_DIM> action_mask{};
 
-    void reset(const MapData& map, COId co0, COId co1, const EnvConfig& config = EnvConfig{}) {
+    int obs_tiles() const { return obs_h * obs_w; }
+    int obs_action_dim() const { return obs_h * obs_w + NON_SPATIAL_DIM; }
+
+    void set_obs_shape(int h, int w) {
+        if (h <= 0 || w <= 0 || h > MAX_MAP_H || w > MAX_MAP_W) {
+            throw std::runtime_error("obs_shape out of bounds for MAX_MAP_H x MAX_MAP_W");
+        }
+        if (h * w < NUM_UNITS) {
+            throw std::runtime_error("obs_h * obs_w must be >= NUM_UNITS (22) for BUILD_UNIT phase");
+        }
+        if (st.height > 0 && (st.height > h || st.width > w)) {
+            throw std::runtime_error("obs_shape is smaller than active map dimensions");
+        }
+        obs_h = h;
+        obs_w = w;
+    }
+
+    // Translates an external canvas action in [0, obs_h*obs_w + 17) into internal [0, ACTION_DIM)
+    int decode_action(int ext_action) const {
+        const int ot = obs_tiles();
+        const int ad = ot + NON_SPATIAL_DIM;
+        if (ext_action < 0 || ext_action >= ad) {
+            return -1;
+        }
+        if (obs_h == MAX_MAP_H && obs_w == MAX_MAP_W) {
+            return ext_action;
+        }
+        if (st.phase == Phase::BUILD_UNIT) {
+            return (ext_action < NUM_UNITS) ? ext_action : -1;
+        }
+        if (ext_action >= ot) {
+            return MAX_TILES + (ext_action - ot);
+        }
+        const int y = ext_action / obs_w;
+        const int x = ext_action % obs_w;
+        if (y < 0 || y >= st.height || x < 0 || x >= st.width) {
+            return -1;
+        }
+        return tile_idx(y, x);
+    }
+
+    void reset(const MapData& map, COId co0, COId co1, const EnvConfig& config = EnvConfig{}, bool fit_obs = false) {
+        if (map.height <= 0 || map.width <= 0 || map.height > MAX_MAP_H || map.width > MAX_MAP_W) {
+            throw std::runtime_error("Map dimensions exceed MAX_MAP_H x MAX_MAP_W");
+        }
+        if (fit_obs) {
+            int fh = map.height;
+            int fw = map.width;
+            while (fh * fw < NUM_UNITS) {
+                if (fh <= fw && fh < MAX_MAP_H) ++fh;
+                else if (fw < MAX_MAP_W) ++fw;
+                else break;
+            }
+            obs_h = fh;
+            obs_w = fw;
+        } else if (map.height > obs_h || map.width > obs_w) {
+            throw std::runtime_error(
+                "Map dimensions exceed configured obs_h x obs_w; call set_obs_shape() or pass fit_obs=true"
+            );
+        }
+
         cfg = config;
         st = GameState{};
-        st.height        = map.height;
-        st.width         = map.width;
-        st.days_limit    = cfg.days_limit;
-        st.capture_limit = cfg.capture_limit;
-        st.income_base   = cfg.income_base;
-        st.terrain       = map.terrain;
-        st.tile_owner    = map.owner;
-        st.players[0].co = co0;
-        st.players[1].co = co1;
-        st.players[0].funds = map.initial_funds;
-        st.players[1].funds = map.initial_funds;
+        st.height         = map.height;
+        st.width          = map.width;
+        st.days_limit     = cfg.days_limit;
+        st.capture_limit  = cfg.capture_limit;
+        st.income_base    = cfg.income_base;
+        st.units_limit    = cfg.units_limit;
+        st.powers_enabled = cfg.powers_enabled;
+        st.base_weather   = cfg.base_weather;
+        st.weather        = cfg.base_weather;
+        st.terrain        = map.terrain;
+        st.tile_owner     = map.owner;
+        st.silo_used      = map.initial_silo_used;
+        st.players[0].co  = co0;
+        st.players[1].co  = co1;
+
+        const int start_funds = (cfg.starting_funds >= 0) ? cfg.starting_funds : map.initial_funds;
+        st.players[0].funds = start_funds;
+        st.players[1].funds = start_funds;
 
         // Detect HQ presence vs Lab-as-HQ fallback
         st.map_has_hq = false;
@@ -63,6 +134,7 @@ public:
             }
         }
 
+        // Pre-deployed units (including AWBW locked units like Black Boats on HQ/Lab)
         for (const auto& sp : map.initial_units) {
             st.units[tile_idx(sp.y, sp.x)] = GameState::spawn_unit(sp.type, sp.owner, sp.hp, false);
         }
@@ -77,6 +149,7 @@ public:
         st.players[p].power_meter_funds = funds;
         rebuild_action_mask();
     }
+
     // Manual resign (CLI/eval only, NOT part of RL action space)
     StepResult resign(uint8_t player) {
         StepResult res;
@@ -133,10 +206,11 @@ public:
              + cfg.w_cap    * static_cast<float>((cap[0] - cap[1]) / 20.0);
     }
 
-    StepResult step(int action) {
+    StepResult step(int ext_action) {
         if (st.game_over) {
             throw std::runtime_error("step() called on finished game");
         }
+        const int action = decode_action(ext_action);
         if (action < 0 || action >= ACTION_DIM || action_mask[action] == 0) {
             throw std::runtime_error("Illegal action executed in AdvanceWarsEnv");
         }
@@ -184,13 +258,16 @@ public:
         return res;
     }
 
-    // Write ego-centric (OBS_CHANNELS, MAX_MAP_H, MAX_MAP_W) float32 tensor
+    // Write ego-centric (OBS_CHANNELS, obs_h, obs_w) float32 tensor, 58-dim gfeat, and (obs_h*obs_w + 17) mask
     void write_observation(float* obs_out, float* global_out, int32_t* co_out, int32_t* phase_out, uint8_t* mask_out) const {
         const uint8_t me  = st.current_player;
         const uint8_t opp = 1 - me;
+        const int ot      = obs_tiles();
+        const int ad      = obs_action_dim();
 
-        std::memset(obs_out, 0, sizeof(float) * OBS_CHANNELS * MAX_TILES);
-        auto plane = [&](int ch) -> float* { return obs_out + ch * MAX_TILES; };
+        std::memset(obs_out, 0, sizeof(float) * OBS_CHANNELS * ot);
+        auto plane   = [&](int ch) -> float* { return obs_out + ch * ot; };
+        auto out_idx = [&](int y, int x) -> int { return y * obs_w + x; };
 
         float* p_bounds  = plane(0);
         float* p_cap     = plane(22);
@@ -215,67 +292,105 @@ public:
         for (int y = 0; y < st.height; ++y) {
             for (int x = 0; x < st.width; ++x) {
                 const int i = tile_idx(y, x);
-                p_bounds[i]  = 1.0f;
-                p_weather[i] = 1.0f;
-                p_day[i]     = day_norm;
-                p_inc_me[i]  = inc_me;
-                p_inc_opp[i] = inc_opp;
+                const int o = out_idx(y, x);
+                p_bounds[o]  = 1.0f;
+                p_weather[o] = 1.0f;
+                p_day[o]     = day_norm;
+                p_inc_me[o]  = inc_me;
+                p_inc_opp[o] = inc_opp;
 
                 const auto terr = st.terrain[i];
                 const int ti = static_cast<int>(terr);
-                plane(1 + ti)[i] = 1.0f;
+                plane(1 + ti)[o] = 1.0f;
 
                 if (TERRAIN_SPECS[ti].is_property) {
-                    const uint8_t o = st.tile_owner[i];
-                    if (o == OWNER_NEUTRAL) plane(19)[i] = 1.0f;
-                    else if (o == me)       plane(20)[i] = 1.0f;
-                    else                    plane(21)[i] = 1.0f;
+                    const uint8_t own = st.tile_owner[i];
+                    if (own == OWNER_NEUTRAL) plane(19)[o] = 1.0f;
+                    else if (own == me)       plane(20)[o] = 1.0f;
+                    else                      plane(21)[o] = 1.0f;
                 }
                 if (st.capture_progress[i] > 0) {
-                    p_cap[i] = static_cast<float>(st.capture_progress[i]) / 20.0f;
+                    p_cap[o] = static_cast<float>(st.capture_progress[i]) / 20.0f;
                 }
                 if (terr == TerrainType::SILO && st.silo_used[i] == 0) {
-                    p_silo[i] = 1.0f;
+                    p_silo[o] = 1.0f;
                 }
 
                 const Unit& u = st.units[i];
                 if (!u.empty()) {
                     const int ui = static_cast<int>(u.type);
                     const auto& us = UNIT_SPECS[ui];
-                    plane(24 + ui)[i] = 1.0f;
-                    if (u.owner == me) plane(46)[i] = 1.0f;
-                    else               plane(47)[i] = 1.0f;
-                    p_hp[i]   = static_cast<float>(u.hp) / 100.0f;
-                    p_ammo[i] = us.max_ammo > 0 ? static_cast<float>(u.ammo) / us.max_ammo : 0.0f;
-                    p_fuel[i] = us.max_fuel > 0 ? static_cast<float>(u.fuel) / us.max_fuel : 0.0f;
-                    if (u.owner == me && u.already_acted == 0) p_ready[i] = 1.0f;
-                    if (u.submerged) p_sub[i] = 1.0f;
-                    if (u.cargo_count > 0) p_cargo[i] = static_cast<float>(u.cargo_count) / 2.0f;
+                    plane(24 + ui)[o] = 1.0f;
+                    if (u.owner == me) plane(46)[o] = 1.0f;
+                    else               plane(47)[o] = 1.0f;
+                    p_hp[o]   = static_cast<float>(u.hp) / 100.0f;
+                    p_ammo[o] = us.max_ammo > 0 ? static_cast<float>(u.ammo) / us.max_ammo : 0.0f;
+                    p_fuel[o] = us.max_fuel > 0 ? static_cast<float>(u.fuel) / us.max_fuel : 0.0f;
+                    if (u.owner == me && u.already_acted == 0) p_ready[o] = 1.0f;
+                    if (u.submerged) p_sub[o] = 1.0f;
+                    if (u.cargo_count > 0) p_cargo[o] = static_cast<float>(u.cargo_count) / 2.0f;
                 }
             }
         }
 
         if (st.phase != Phase::SELECT_ACTOR && st.selected_actor >= 0) {
-            p_sel_a[st.selected_actor] = 1.0f;
+            p_sel_a[out_idx(tile_y(st.selected_actor), tile_x(st.selected_actor))] = 1.0f;
         }
         if ((st.phase == Phase::SELECT_ORDER || st.phase == Phase::SILO_TARGET) && st.selected_dest >= 0) {
-            p_sel_d[st.selected_dest] = 1.0f;
+            p_sel_d[out_idx(tile_y(st.selected_dest), tile_x(st.selected_dest))] = 1.0f;
         }
 
-        // Global CO feature vector (me first, then enemy)
+        // Global CO feature vector (me first, then enemy) + 10 dynamic match-rule scalars
         const auto f_me  = extract_co_features(st.make_player_ctx(me),  st.players[me].power_meter_funds,  st.players[me].powers_used,  st.weather);
         const auto f_opp = extract_co_features(st.make_player_ctx(opp), st.players[opp].power_meter_funds, st.players[opp].powers_used, st.weather);
         std::memcpy(global_out, f_me.data(), sizeof(float) * CO_FEAT_DIM);
         std::memcpy(global_out + CO_FEAT_DIM, f_opp.data(), sizeof(float) * CO_FEAT_DIM);
 
+        float* r_out = global_out + 2 * CO_FEAT_DIM;
+        const bool has_cap   = (st.capture_limit > 0);
+        const bool has_days  = (st.days_limit > 0);
+        const bool has_ulim  = (st.units_limit > 0);
+        const int my_cap_p   = st.count_properties(me, true);
+        const int opp_cap_p  = st.count_properties(opp, true);
+        const int prop_diff  = st.count_properties(me, false) - st.count_properties(opp, false);
+
+        r_out[0] = has_cap ? 1.0f : 0.0f;
+        r_out[1] = has_cap ? std::min(1.0f, static_cast<float>(my_cap_p)  / static_cast<float>(st.capture_limit)) : 0.0f;
+        r_out[2] = has_cap ? std::min(1.0f, static_cast<float>(opp_cap_p) / static_cast<float>(st.capture_limit)) : 0.0f;
+        r_out[3] = has_days ? 1.0f : 0.0f;
+        r_out[4] = has_days ? std::clamp(static_cast<float>(st.days_limit - st.day + 1) / static_cast<float>(st.days_limit), 0.0f, 1.0f) : 0.0f;
+        r_out[5] = std::clamp(static_cast<float>(prop_diff) / 10.0f, -1.0f, 1.0f);
+        r_out[6] = static_cast<float>(st.income_base) / 1000.0f;
+        r_out[7] = has_ulim ? 1.0f : 0.0f;
+        r_out[8] = has_ulim ? std::min(1.0f, static_cast<float>(st.count_units(me)) / static_cast<float>(st.units_limit)) : 0.0f;
+        r_out[9] = st.powers_enabled ? 1.0f : 0.0f;
+
         co_out[0] = static_cast<int32_t>(st.players[me].co);
         co_out[1] = static_cast<int32_t>(st.players[opp].co);
         *phase_out = static_cast<int32_t>(st.phase);
-        std::memcpy(mask_out, action_mask.data(), ACTION_DIM);
+
+        std::memset(mask_out, 0, ad);
+        if (st.game_over) return;
+
+        if (obs_h == MAX_MAP_H && obs_w == MAX_MAP_W) {
+            std::memcpy(mask_out, action_mask.data(), ACTION_DIM);
+        } else if (st.phase == Phase::BUILD_UNIT) {
+            std::memcpy(mask_out, action_mask.data(), NUM_UNITS);
+        } else {
+            for (int y = 0; y < st.height; ++y) {
+                for (int x = 0; x < st.width; ++x) {
+                    mask_out[out_idx(y, x)] = action_mask[tile_idx(y, x)];
+                }
+            }
+            for (int k = 0; k < NON_SPATIAL_DIM; ++k) {
+                mask_out[ot + k] = action_mask[MAX_TILES + k];
+            }
+        }
     }
 
     // Public helper for testing/inspection
     bool can_build_at(int idx, uint8_t p, TerrainType& out_fac_type) const {
+        if (st.units_limit > 0 && st.count_units(p) >= st.units_limit) return false;
         if (!st.units[idx].empty() || st.tile_owner[idx] != p) return false;
         const TerrainType t = st.terrain[idx];
         if (t == TerrainType::BASE || t == TerrainType::AIRPORT || t == TerrainType::PORT) {
@@ -328,6 +443,9 @@ private:
         st.selected_actor = -1;
         st.selected_dest  = -1;
 
+        // Track whether this is player p's very first turn (Day 1 for both P0 and P1)
+        bool is_player_first_turn = first_turn;
+
         if (!first_turn) {
             if (p == 0) {
                 st.day += 1;
@@ -339,11 +457,14 @@ private:
                     else                          finish_game(OWNER_NEUTRAL, VictoryReason::DAYS_LIMIT_DRAW);
                     return;
                 }
+            } else if (st.day == 1) {
+                // Player 1 on Day 1 has not acted yet -> skip fuel upkeep & repair drain
+                is_player_first_turn = true;
             }
-            // Clear active CO power & caster's weather
+            // Clear active CO power & restore caster's weather to base_weather
             st.players[p].power = PowerState::NONE;
             if (st.weather_caster == p) {
-                st.weather = Weather::CLEAR;
+                st.weather = st.base_weather;
                 st.weather_caster = OWNER_NEUTRAL;
             }
         }
@@ -353,7 +474,7 @@ private:
 
         const auto& co_spec = CO_SPECS[static_cast<size_t>(st.players[p].co)];
 
-        if (!first_turn) {
+        if (!is_player_first_turn) {
             // 1. Property repairs & refuels (runs before fuel-out crash checks)
             for (int y = 0; y < st.height; ++y) {
                 for (int x = 0; x < st.width; ++x) {
@@ -377,9 +498,9 @@ private:
                     if (can_repair) {
                         u.ammo = us.max_ammo;
                         u.fuel = us.max_fuel;
-                        if (u.hp < MAX_HP) {
+                        const int cur_vhp = visual_hp(u.hp);
+                        if (cur_vhp < 10) {
                             const int max_heal_vhp = (20 + co_spec.repair_hp_bonus) / 10;
-                            const int cur_vhp = visual_hp(u.hp);
                             const int unit_cost = unit_build_cost(u.type, st.players[p].co, PowerState::NONE);
                             const int cost_per_hp = unit_cost / 10;
                             int healed_vhp = 0;
@@ -443,7 +564,7 @@ private:
                             const auto& cs = UNIT_SPECS[static_cast<size_t>(cu.type)];
                             cu.ammo = cs.max_ammo;
                             cu.fuel = cs.max_fuel;
-                            if (cu.hp < MAX_HP) {
+                            if (visual_hp(cu.hp) < 10) {
                                 cu.hp = static_cast<uint8_t>(std::min(MAX_HP, static_cast<int>(cu.hp) + 20));
                             }
                         }
@@ -467,8 +588,10 @@ private:
             }
         }
 
-        // Fuel crashes can cause a Rout
-        check_victory_after_action();
+        // Fuel crashes can cause a Rout (skip on first turn so 0-unit build-only start maps don't instant-end)
+        if (!is_player_first_turn) {
+            check_victory_after_action();
+        }
     }
 
     void rebuild_action_mask() {
@@ -494,8 +617,10 @@ private:
                     }
                 }
             }
-            if (can_activate_power(st, p, false)) action_mask[ACT_COP]  = 1;
-            if (can_activate_power(st, p, true))  action_mask[ACT_SCOP] = 1;
+            if (st.powers_enabled) {
+                if (can_activate_power(st, p, false)) action_mask[ACT_COP]  = 1;
+                if (can_activate_power(st, p, true))  action_mask[ACT_SCOP] = 1;
+            }
             action_mask[ACT_END_TURN] = 1;
         } else if (st.phase == Phase::BUILD_UNIT) {
             TerrainType fac = TerrainType::BASE;
@@ -510,6 +635,9 @@ private:
             }
         } else if (st.phase == Phase::SELECT_DEST) {
             compute_reachable_tiles(st, st.selected_actor, cached_stop, cached_cost);
+            // Always allow staying on own tile (essential for locked AWBW units like Black Boat on HQ)
+            cached_stop[st.selected_actor] = 1;
+            cached_cost[st.selected_actor] = 0;
             for (int y = 0; y < st.height; ++y) {
                 for (int x = 0; x < st.width; ++x) {
                     const int i = tile_idx(y, x);
@@ -593,7 +721,7 @@ private:
             action_mask[ORD_LAUNCH_SILO] = 1;
         }
 
-        // UNLOAD cargo slot 0 / slot 1
+        // UNLOAD cargo slot 0 / slot 1 (supports HQ Black Boat boosting!)
         for (int slot = 0; slot < u.cargo_count; ++slot) {
             const auto& cu = u.cargo[slot];
             const auto& cs = UNIT_SPECS[static_cast<size_t>(cu.type)];
@@ -602,7 +730,6 @@ private:
                 const int ny = dy + DIR_DY[d], nx = dx + DIR_DX[d];
                 if (!st.in_bounds(ny, nx)) continue;
                 const int nidx = tile_idx(ny, nx);
-                // Tile is free if empty OR is the transport's vacated origin tile
                 const bool free_tile = st.units[nidx].empty() || (nidx == st.selected_actor && !stayed);
                 if (!free_tile) continue;
                 const uint8_t mc = effective_terrain_cost(
@@ -614,7 +741,7 @@ private:
             }
         }
 
-        // BLACK BOAT REPAIR adjacent friendly unit
+        // BLACK BOAT REPAIR adjacent friendly unit (1 HP + free ammo/fuel refill)
         if (has_flag(u.type, UF::CAN_REPAIR)) {
             for (int d = 0; d < 4; ++d) {
                 const int ny = dy + DIR_DY[d], nx = dx + DIR_DX[d];
@@ -624,7 +751,7 @@ private:
                 const Unit& adj = st.units[nidx];
                 if (adj.empty() || adj.owner != p) continue;
                 const auto& as = UNIT_SPECS[static_cast<size_t>(adj.type)];
-                if (adj.hp < MAX_HP || adj.fuel < as.max_fuel || adj.ammo < as.max_ammo) {
+                if (visual_hp(adj.hp) < 10 || adj.fuel < as.max_fuel || adj.ammo < as.max_ammo) {
                     action_mask[ORD_REPAIR_BASE + d] = 1;
                 }
             }
@@ -680,14 +807,15 @@ private:
                 };
                 st.units[src].clear();
             } else {
-                // JOIN
+                // AWBW JOIN (preserves st.capture_progress[dst] for join-capping!)
+                // Uses visual HP addition (e.g. 5HP + 5HP = 10HP) and day-to-day cost for excess HP refund
                 const auto& sp = UNIT_SPECS[static_cast<size_t>(mover.type)];
                 const int sum_vhp = visual_hp(mover.hp) + visual_hp(target.hp);
                 if (sum_vhp > 10) {
-                    const int unit_cost = unit_build_cost(mover.type, st.players[mover.owner].co, st.players[mover.owner].power);
+                    const int unit_cost = unit_build_cost(mover.type, st.players[mover.owner].co, PowerState::NONE);
                     st.players[mover.owner].funds += (unit_cost * (sum_vhp - 10)) / 10;
                 }
-                target.hp   = static_cast<uint8_t>(std::min(MAX_HP, static_cast<int>(mover.hp) + static_cast<int>(target.hp)));
+                target.hp   = static_cast<uint8_t>(std::min(MAX_HP, sum_vhp * 10));
                 target.ammo = static_cast<uint8_t>(std::min<int>(sp.max_ammo, mover.ammo + target.ammo));
                 target.fuel = static_cast<uint8_t>(std::min<int>(sp.max_fuel, mover.fuel + target.fuel));
                 target.already_acted = 1;
@@ -704,7 +832,14 @@ private:
         action_mask.fill(0);
         fill_order_mask();
         int order_count = 0;
-        for (int i = 0; i < ACTION_DIM; ++i) order_count += action_mask[i];
+        for (int y = 0; y < st.height; ++y) {
+            for (int x = 0; x < st.width; ++x) {
+                order_count += action_mask[tile_idx(y, x)];
+            }
+        }
+        for (int k = 0; k < NON_SPATIAL_DIM; ++k) {
+            order_count += action_mask[MAX_TILES + k];
+        }
 
         if (order_count == 1 && action_mask[ORD_WAIT] == 1) {
             commit_move(src, dst);
@@ -755,6 +890,7 @@ private:
             st.capture_progress[dst] = 0;
             unload_cargo(u, dst, 1, action - ORD_UNLOAD1_BASE);
         } else if (action >= ORD_REPAIR_BASE && action < ORD_REPAIR_BASE + 4) {
+            // AWBW Black Boat Repair: refills ammo & fuel for free; if visual_hp < 10 and affordable, heals 1 HP for 10% D2D cost
             st.capture_progress[dst] = 0;
             const int dir = action - ORD_REPAIR_BASE;
             const int tidx = tile_idx(tile_y(dst) + DIR_DY[dir], tile_x(dst) + DIR_DX[dir]);
@@ -762,8 +898,8 @@ private:
             const auto& as = UNIT_SPECS[static_cast<size_t>(adj.type)];
             adj.ammo = as.max_ammo;
             adj.fuel = as.max_fuel;
-            if (adj.hp < MAX_HP) {
-                const int cost_per_hp = unit_build_cost(adj.type, st.players[p].co, st.players[p].power) / 10;
+            if (visual_hp(adj.hp) < 10) {
+                const int cost_per_hp = unit_build_cost(adj.type, st.players[p].co, PowerState::NONE) / 10;
                 if (st.players[p].funds >= cost_per_hp) {
                     st.players[p].funds -= cost_per_hp;
                     adj.hp = static_cast<uint8_t>(std::min(MAX_HP, static_cast<int>(adj.hp) + 10));
@@ -944,17 +1080,39 @@ private:
     }
 };
 
-// OpenMP-parallel vectorized batch of environments for high-throughput PPO rollouts
+// OpenMP-parallel vectorized batch of environments with runtime (obs_h, obs_w) canvas
 class VecEnv {
 public:
     std::vector<AdvanceWarsEnv> envs;
     int num_envs = 0;
     int num_threads = 1;
+    int obs_h = MAX_MAP_H;
+    int obs_w = MAX_MAP_W;
 
-    VecEnv(int n, int threads = 4) : envs(n), num_envs(n), num_threads(threads) {}
+    VecEnv(int n, int threads = 4, int h = MAX_MAP_H, int w = MAX_MAP_W)
+        : envs(n), num_envs(n), num_threads(threads) {
+        set_obs_shape(h, w);
+    }
+
+    int obs_tiles() const { return obs_h * obs_w; }
+    int obs_action_dim() const { return obs_h * obs_w + NON_SPATIAL_DIM; }
+
+    void set_obs_shape(int h, int w) {
+        if (h <= 0 || w <= 0 || h > MAX_MAP_H || w > MAX_MAP_W) {
+            throw std::runtime_error("VecEnv obs_shape out of bounds for MAX_MAP_H x MAX_MAP_W");
+        }
+        if (h * w < NUM_UNITS) {
+            throw std::runtime_error("VecEnv obs_h * obs_w must be >= NUM_UNITS (22)");
+        }
+        obs_h = h;
+        obs_w = w;
+        for (auto& e : envs) {
+            e.set_obs_shape(h, w);
+        }
+    }
 
     void reset_env(int i, const MapData& map, int co0, int co1, const EnvConfig& cfg) {
-        envs[i].reset(map, static_cast<COId>(co0), static_cast<COId>(co1), cfg);
+        envs[i].reset(map, static_cast<COId>(co0), static_cast<COId>(co1), cfg, false);
     }
 
     void step_batch(
@@ -990,14 +1148,15 @@ public:
     }
 
     void observe_batch(
-        float* obs,         // [N, 62, 20, 20]
-        float* global_feat, // [N, 48]
+        float* obs,         // [N, 62, obs_h, obs_w]
+        float* global_feat, // [N, 58]
         int32_t* co_ids,    // [N, 2]
         int32_t* phases,    // [N]
-        uint8_t* masks,     // [N, 417]
+        uint8_t* masks,     // [N, obs_h * obs_w + 17]
         uint8_t* cur_player // [N]
     ) const {
-        const size_t obs_stride = static_cast<size_t>(OBS_CHANNELS) * MAX_TILES;
+        const size_t obs_stride  = static_cast<size_t>(OBS_CHANNELS) * obs_tiles();
+        const size_t mask_stride = static_cast<size_t>(obs_action_dim());
 #ifdef _OPENMP
         #pragma omp parallel for num_threads(num_threads) schedule(static) if(num_envs >= 8)
 #endif
@@ -1007,7 +1166,7 @@ public:
                 global_feat + i * GLOBAL_FEAT_DIM,
                 co_ids + i * 2,
                 phases + i,
-                masks + i * ACTION_DIM
+                masks + i * mask_stride
             );
             cur_player[i] = envs[i].st.current_player;
         }

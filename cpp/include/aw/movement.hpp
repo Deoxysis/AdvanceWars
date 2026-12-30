@@ -12,12 +12,14 @@ inline bool can_join_units(const Unit& mover, const Unit& target) {
     if (mover.owner != target.owner) return false;
     if (mover.type != target.type) return false;
     if (mover.cargo_count > 0 || target.cargo_count > 0) return false;
-    return visual_hp(target.hp) < 10; // Cannot join into a full 10-HP unit
+    // Allows join-capping into an already-acted damaged unit as long as visual HP < 10
+    return visual_hp(target.hp) < 10;
 }
 
 inline bool can_load_into(const Unit& mover, const Unit& target) {
     if (mover.empty() || target.empty()) return false;
     if (mover.owner != target.owner) return false;
+    if (mover.cargo_count > 0) return false; // Prevent nested transports (e.g. loaded APC into Lander)
     const auto& ts = UNIT_SPECS[static_cast<size_t>(target.type)];
     if ((ts.flags & UF::TRANSPORT) == 0) return false;
     if (target.cargo_count >= ts.transport_cap) return false;
@@ -25,7 +27,7 @@ inline bool can_load_into(const Unit& mover, const Unit& target) {
 }
 
 // Computes exact reachable STOP tiles (out_stop[idx] == 1) and cost-to-reach (out_cost[idx])
-// for the unit standing at src_idx.
+// for the unit standing at src_idx. Works dynamically for any map <= MAX_MAP_H x MAX_MAP_W.
 inline void compute_reachable_tiles(
     const GameState& st,
     int src_idx,
@@ -42,15 +44,21 @@ inline void compute_reachable_tiles(
     const auto& us = UNIT_SPECS[static_cast<size_t>(u.type)];
     const int max_mv = std::min(effective_move(u.type, ps.co, ps.power), static_cast<int>(u.fuel));
 
-    // Tiny fixed-size bucket/array queue (map <= 400 tiles, max_mv <= 11)
-    uint16_t queue[MAX_TILES * 2];
+    // Overflow-proof circular queue with in_queue guard (bounded by MAX_TILES)
+    std::array<uint16_t, MAX_TILES> queue{};
+    std::array<uint8_t, MAX_TILES> in_queue{};
     int q_head = 0, q_tail = 0;
 
     out_cost[src_idx] = 0;
-    queue[q_tail++] = static_cast<uint16_t>(src_idx);
+    queue[q_tail] = static_cast<uint16_t>(src_idx);
+    q_tail = (q_tail + 1) % MAX_TILES;
+    in_queue[src_idx] = 1;
 
-    while (q_head < q_tail) {
-        const int cur = queue[q_head++];
+    while (q_head != q_tail) {
+        const int cur = queue[q_head];
+        q_head = (q_head + 1) % MAX_TILES;
+        in_queue[cur] = 0;
+
         const int cy = tile_y(cur);
         const int cx = tile_x(cur);
         const int cur_cost = out_cost[cur];
@@ -73,14 +81,16 @@ inline void compute_reachable_tiles(
             const int next_cost = cur_cost + step_cost;
             if (next_cost <= max_mv && next_cost < out_cost[nxt]) {
                 out_cost[nxt] = static_cast<uint8_t>(next_cost);
-                if (q_tail < MAX_TILES * 2) {
-                    queue[q_tail++] = static_cast<uint16_t>(nxt);
+                if (!in_queue[nxt]) {
+                    queue[q_tail] = static_cast<uint16_t>(nxt);
+                    q_tail = (q_tail + 1) % MAX_TILES;
+                    in_queue[nxt] = 1;
                 }
             }
         }
     }
 
-    // Filter valid stopping tiles: empty, self, or valid LOAD / JOIN onto friendly unit
+    // Filter valid stopping tiles: empty, self (incl. locked HQ Black Boats), or valid LOAD / JOIN
     for (int y = 0; y < st.height; ++y) {
         for (int x = 0; x < st.width; ++x) {
             const int idx = tile_idx(y, x);

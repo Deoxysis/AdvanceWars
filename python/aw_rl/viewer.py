@@ -37,6 +37,7 @@ def snapshot_env(env: aw_sim.AdvanceWarsEnv, h: int, w: int, co0: int, co1: int,
                     "owner": u["owner"],
                     "hp": (u["hp"] + 9) // 10,
                     "acted": u["acted"],
+                    "sub": u["sub"],
                     "cargo": u["cargo"],
                 })
         tiles.append(row_t)
@@ -75,7 +76,7 @@ def render_ascii(env: aw_sim.AdvanceWarsEnv, h: int, w: int, co0: int, co1: int)
                 owner_tag = "R" if u["owner"] == 0 else "B"
                 cells.append(f"{owner_tag}{_UNIT_CODE[u['type']]}{vhp_c}")
             else:
-                tc = _TERR_CHAR[t["terrain"]]
+                tc = "x" if (t["terrain"] == 16 and t["silo_used"]) else _TERR_CHAR[t["terrain"]]
                 oc = "0" if t["owner"] == 0 else ("1" if t["owner"] == 1 else ".")
                 cells.append(f" {tc}{oc} ")
         lines.append(f"{y:2d}: " + " ".join(cells))
@@ -105,22 +106,25 @@ def save_html_replay(frames: List[Dict[str, Any]], out_path: str | Path) -> Path
 <meta charset="utf-8" />
 <title>Advance Wars RL Replay</title>
 <style>
-  body {{ font-family: system-ui, sans-serif; background: #12161f; color: #e6edf3; margin: 20px; }}
-  .hud {{ display: flex; gap: 20px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }}
-  .badge {{ padding: 6px 12px; border-radius: 6px; background: #1e2636; font-weight: 600; }}
+  body {{ font-family: system-ui, sans-serif; background: #12161f; color: #e6edf3; margin: 16px; }}
+  .hud {{ display: flex; gap: 14px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }}
+  .badge {{ padding: 6px 12px; border-radius: 6px; background: #1e2636; font-weight: 600; font-size: 13px; }}
   .p0 {{ border-left: 4px solid #ef4444; }}
   .p1 {{ border-left: 4px solid #3b82f6; }}
-  .controls {{ display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }}
+  .controls {{ display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }}
   button {{ background: #2b364d; color: #fff; border: none; padding: 6px 12px; border-radius: 5px; cursor: pointer; }}
   button:hover {{ background: #3b4b6b; }}
+  #board-wrap {{ overflow: auto; max-width: 100%; }}
   #board {{ display: grid; gap: 1px; background: #0a0d12; padding: 4px; width: fit-content; border-radius: 6px; }}
-  .tile {{ width: 38px; height: 38px; position: relative; font-size: 10px; display: flex; align-items: center; justify-content: center; user-select: none; }}
-  .prop-tag {{ position: absolute; top: 1px; left: 2px; font-size: 9px; font-weight: 700; opacity: 0.9; }}
-  .unit {{ width: 30px; height: 30px; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 11px; color: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.6); position: relative; }}
+  .tile {{ width: var(--tile, 38px); height: var(--tile, 38px); position: relative; font-size: 10px; display: flex; align-items: center; justify-content: center; user-select: none; }}
+  .prop-tag {{ position: absolute; top: 1px; left: 2px; font-size: var(--ptag, 9px); font-weight: 700; opacity: 0.9; color: #111827; text-shadow: 0 0 2px rgba(255,255,255,0.65); }}
+  .unit {{ width: var(--unit, 30px); height: var(--unit, 30px); border-radius: 5px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: var(--ufont, 11px); color: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.6); position: relative; box-sizing: border-box; }}
   .u0 {{ background: #dc2626; border: 2px solid #fca5a5; }}
   .u1 {{ background: #2563eb; border: 2px solid #93c5fd; }}
   .acted {{ filter: brightness(0.62); }}
-  .hp {{ position: absolute; bottom: -2px; right: 1px; font-size: 9px; background: rgba(0,0,0,0.75); padding: 0 2px; border-radius: 2px; }}
+  .sub {{ border-style: dashed; opacity: 0.85; }}
+  .hp {{ position: absolute; bottom: -2px; right: 1px; font-size: var(--hpfont, 9px); background: rgba(0,0,0,0.78); padding: 0 2px; border-radius: 2px; line-height: 1.1; }}
+  .cargo {{ position: absolute; top: -2px; right: 1px; font-size: 8px; background: #f59e0b; color: #111; padding: 0 2px; border-radius: 2px; line-height: 1.1; font-weight: 800; }}
 </style>
 </head>
 <body>
@@ -132,7 +136,7 @@ def save_html_replay(frames: List[Dict[str, Any]], out_path: str | Path) -> Path
   <input id="slider" type="range" min="0" max="0" value="0" oninput="go(parseInt(this.value))" style="width:260px" />
   <span id="frameInfo"></span>
 </div>
-<div id="board"></div>
+<div id="board-wrap"><div id="board"></div></div>
 <script>
 const FRAMES = {data_json};
 const T_COLOR = [
@@ -149,31 +153,45 @@ function render() {{
   const f = FRAMES[idx];
   const winTxt = f.game_over ? (" | WINNER: " + (f.winner === 2 ? "DRAW" : "P"+f.winner) + " (" + f.reason + ")") : "";
   document.getElementById("hud").innerHTML =
-    `<div class="badge">Day ${{f.day}} &bull; Turn P${{f.cur}}${{winTxt}}</div>` +
+    `<div class="badge">Day ${{f.day}} &bull; Turn P${{f.cur}} (${{f.h}}x${{f.w}})${{winTxt}}</div>` +
     `<div class="badge p0">P0 ${{f.co[0]}}: ${{f.funds[0]}}G</div>` +
     `<div class="badge p1">P1 ${{f.co[1]}}: ${{f.funds[1]}}G</div>` +
     (f.note ? `<div class="badge">${{f.note}}</div>` : "");
   document.getElementById("frameInfo").textContent = `${{idx + 1}} / ${{FRAMES.length}}`;
   slider.value = idx;
 
+  // Responsive tile sizing so 8x8 looks crisp and 30x25..36x36 fit without cramped overflow
+  const tilePx = (f.w > 26 || f.h > 24) ? 26 : ((f.w > 20 || f.h > 18) ? 30 : 38);
+  const unitPx = Math.max(20, tilePx - 6);
+  const uFont = tilePx <= 26 ? 9 : (tilePx <= 30 ? 10 : 11);
+  const hpFont = tilePx <= 26 ? 8 : 9;
+
   const board = document.getElementById("board");
-  board.style.gridTemplateColumns = `repeat(${{f.w}}, 38px)`;
+  board.style.setProperty("--tile", tilePx + "px");
+  board.style.setProperty("--unit", unitPx + "px");
+  board.style.setProperty("--ufont", uFont + "px");
+  board.style.setProperty("--hpfont", hpFont + "px");
+  board.style.setProperty("--ptag", (tilePx <= 26 ? 8 : 9) + "px");
+  board.style.gridTemplateColumns = `repeat(${{f.w}}, ${{tilePx}}px)`;
+
   const umap = {{}};
-  for (const u of f.units) umap[u.y * 100 + u.x] = u;
+  for (const u of f.units) umap[u.y * f.w + u.x] = u;
 
   let html = "";
   for (let y = 0; y < f.h; y++) {{
     for (let x = 0; x < f.w; x++) {{
       const [t, o, cap, su] = f.tiles[y][x];
-      const bg = T_COLOR[t] || "#7cb342";
+      const isEmptySilo = (t === 16 && su === 1);
+      const bg = isEmptySilo ? "#90a4ae" : (T_COLOR[t] || "#7cb342");
       const isProp = t >= 9 && t <= 15;
       const border = isProp ? `box-shadow: inset 0 0 0 3px ${{OWN_RING[o]}};` : "";
-      const lbl = T_LABEL[t] + (cap > 0 ? `(${{cap}})` : "");
-      const u = umap[y * 100 + x];
+      const baseLbl = isEmptySilo ? "x" : T_LABEL[t];
+      const lbl = baseLbl + (cap > 0 ? `(${{cap}})` : "");
+      const u = umap[y * f.w + x];
       const uHtml = u
-        ? `<div class="unit u${{u.owner}} ${{u.acted ? 'acted' : ''}}">${{u.code}}<span class="hp">${{u.hp}}</span></div>`
+        ? `<div class="unit u${{u.owner}} ${{u.acted ? 'acted' : ''}} ${{u.sub ? 'sub' : ''}}" title="P${{u.owner}} ${{u.code}} ${{u.hp}}HP (${{y}},${{x}})">${{u.code}}<span class="hp">${{u.hp}}</span>${{u.cargo > 0 ? `<span class="cargo">L${{u.cargo}}</span>` : ""}}</div>`
         : "";
-      html += `<div class="tile" style="background:${{bg}};${{border}}"><span class="prop-tag">${{lbl}}</span>${{uHtml}}</div>`;
+      html += `<div class="tile" style="background:${{bg}};${{border}}" title="(${{y}},${{x}})"><span class="prop-tag">${{lbl}}</span>${{uHtml}}</div>`;
     }}
   }}
   board.innerHTML = html;

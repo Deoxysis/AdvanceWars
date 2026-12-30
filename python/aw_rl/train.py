@@ -18,12 +18,10 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import aw_sim
 from .greedy_bot import GreedyBot
 from .league import COSampler, LeagueEntry, PFSPLeague
-from .maps import MapSpec, get_curriculum_maps
+from .maps import MapSpec, get_curriculum_maps, get_eval_maps
 from .model import (
-    ACTION_DIM,
     GLOBAL_FEAT_DIM,
-    MAX_MAP_H,
-    MAX_MAP_W,
+    NON_SPATIAL_DIM,
     OBS_CHANNELS,
     AdvanceWarsNet,
     ModelConfig,
@@ -89,11 +87,13 @@ class _DDPActionValueWrapper(nn.Module):
 @dataclass
 class TrainConfig:
     # Curriculum & ruleset
-    map_stage: int = 1             # 1=micro, 2=ground/air, 3=full map pool
+    map_stage: int = 1             # 1=micro, 2=ground/air, 3=full map pool + AWBW Live League
     co_mode: str = "andy"          # 'andy' | 'core' | 'all_28'
     days_limit: int = 35
     capture_limit: int = 0
     include_rot180: bool = True
+    randomize_rules: bool = True   # Domain-randomize match settings in Stage >= 2 (70% standard / 30% challenger)
+    variant_rules_prob: float = 0.30
 
     # Environment & rollout sizing (per rank in DDP)
     num_envs: int = 64
@@ -120,7 +120,7 @@ class TrainConfig:
     minibatch_size: int = 256      # Per-rank minibatch size (effective batch = minibatch_size * world_size)
     target_kl: float = 0.03
     use_amp: bool = True
-    ddp_find_unused_parameters: bool = True  # Safe when phase heads (e.g. silo/build) are absent in a batch
+    ddp_find_unused_parameters: bool = True
 
     # Zero-sum dense shaping annealing (alpha_start -> alpha_end over total_updates)
     shaping_alpha_start: float = 1.0
@@ -132,11 +132,11 @@ class TrainConfig:
 
     # League, evaluation & Kaggle persistence
     save_dir: str = "runs/aw_ppo"
-    league_save_every: int = 15    # Add frozen snapshot to PFSP pool every N updates
-    eval_every: int = 20           # Canary eval vs GreedyBot every N updates
+    league_save_every: int = 15
+    eval_every: int = 20
     eval_games: int = 12
     checkpoint_every_min: float = 25.0
-    max_wall_minutes: float = 0.0  # >0 for Kaggle auto-stop (e.g. 590 for ~9.98h total billed session)
+    max_wall_minutes: float = 0.0
     seed: int = 42
 
     def to_dict(self) -> dict:
@@ -149,16 +149,20 @@ class TrainConfig:
 
 
 class RolloutBuffer:
-    """Compact CPU rollout storage (float16 obs) with per-(env, player) GAE streams."""
+    """Compact CPU rollout storage (float16 obs) sized to the active stage's (obs_h, obs_w) canvas."""
 
-    def __init__(self, capacity: int, num_envs: int):
+    def __init__(self, capacity: int, num_envs: int, obs_h: int, obs_w: int):
         self.capacity = capacity
         self.num_envs = num_envs
-        self.obs = np.zeros((capacity, OBS_CHANNELS, MAX_MAP_H, MAX_MAP_W), dtype=np.float16)
+        self.obs_h = obs_h
+        self.obs_w = obs_w
+        self.action_dim = obs_h * obs_w + NON_SPATIAL_DIM
+
+        self.obs = np.zeros((capacity, OBS_CHANNELS, obs_h, obs_w), dtype=np.float16)
         self.gfeat = np.zeros((capacity, GLOBAL_FEAT_DIM), dtype=np.float32)
         self.co_ids = np.zeros((capacity, 2), dtype=np.int32)
         self.phase = np.zeros((capacity,), dtype=np.int32)
-        self.mask = np.zeros((capacity, ACTION_DIM), dtype=np.uint8)
+        self.mask = np.zeros((capacity, self.action_dim), dtype=np.uint8)
         self.actions = np.zeros((capacity,), dtype=np.int32)
         self.log_probs = np.zeros((capacity,), dtype=np.float32)
         self.values = np.zeros((capacity,), dtype=np.float32)
@@ -250,7 +254,6 @@ class RolloutBuffer:
                 if self.dones[last]:
                     next_val = 0.0
                 else:
-                    # Zero-sum symmetry: V(s_for_p) = -V(s_for_opp) if rollout cut mid-opponent-turn
                     next_val = float(v_boot[i]) if int(cur_player[i]) == p else -float(v_boot[i])
                 gae = 0.0
                 for idx in reversed(stream):
@@ -260,6 +263,20 @@ class RolloutBuffer:
                     self.advantages[idx] = gae
                     self.returns[idx] = gae + self.values[idx]
                     next_val = float(self.values[idx])
+
+
+def _compute_canvas_shape(maps: List[MapSpec]) -> Tuple[int, int]:
+    """Computes tightest rectangular (obs_h, obs_w) covering all maps in the pool."""
+    h = max(m.height for m in maps)
+    w = max(m.width for m in maps)
+    while h * w < aw_sim.NUM_UNITS:
+        if h <= w and h < aw_sim.MAX_MAP_H:
+            h += 1
+        elif w < aw_sim.MAX_MAP_W:
+            w += 1
+        else:
+            break
+    return h, w
 
 
 def evaluate_vs_greedy(
@@ -273,7 +290,7 @@ def evaluate_vs_greedy(
     seed: int = 12345,
     replay_path: Optional[Path] = None,
 ) -> Dict[str, float]:
-    """Deterministic canary evaluation of current policy vs GreedyBot."""
+    """Deterministic canary evaluation of current policy vs GreedyBot at native map size."""
     model.eval()
     rng = np.random.default_rng(seed)
     greedy = GreedyBot(seed=seed + 77)
@@ -284,15 +301,14 @@ def evaluate_vs_greedy(
     for g in range(games):
         spec = maps[g % len(maps)]
         co0, co1 = co_sampler.sample(rng)
-        # Mirror COs in eval so win rate measures skill, not CO matchup bias
         co1 = co0
         learner_side = g % 2
 
         env = aw_sim.AdvanceWarsEnv()
         cfg = aw_sim.EnvConfig()
         cfg.days_limit = days_limit
-        cfg.capture_limit = capture_limit
-        env.reset(spec.to_cpp(), co0, co1, cfg)
+        cfg.capture_limit = capture_limit if capture_limit > 0 else spec.capture_limit
+        env.reset(spec.to_cpp(), co0, co1, cfg, fit_obs=True)
 
         rec = ReplayRecorder(spec.height, spec.width, co0, co1) if (g == 0 and replay_path is not None) else None
         if rec:
@@ -300,7 +316,7 @@ def evaluate_vs_greedy(
 
         steps = 0
         with torch.no_grad():
-            while not env.game_over and steps < 5000:
+            while not env.game_over and steps < 8000:
                 obs, gfeat, co_ids, phase, mask = env.observe()
                 cur = env.current_player
                 if cur == learner_side:
@@ -363,12 +379,9 @@ class Trainer:
             self.device = torch.device("cpu")
 
         self.use_amp = self.cfg.use_amp and (self.device.type == "cuda")
-
-        # Keep PyTorch CPU threads from oversubscribing cores shared with VecEnv OpenMP
         if self.is_distributed:
             torch.set_num_threads(1)
 
-        # Distinct per-rank RNG seeds for independent rollouts; DDP syncs initial weights from rank 0
         rank_seed = self.cfg.seed + 10007 * self.rank
         torch.manual_seed(rank_seed)
         if self.device.type == "cuda":
@@ -411,13 +424,25 @@ class Trainer:
 
         self.maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=self.cfg.include_rot180)
         self.cpp_maps = [m.to_cpp() for m in self.maps]
+        self.map_cap_props = [m.count_cap_limit_props() for m in self.maps]
+        self.obs_h, self.obs_w = _compute_canvas_shape(self.maps)
 
-        # Split OpenMP threads across ranks so total threads stay within VM CPU budget
         rank_threads = max(1, self.cfg.num_threads // self.world_size) if self.is_distributed else self.cfg.num_threads
-        self.vec = aw_sim.VecEnv(self.cfg.num_envs, rank_threads)
-        self.buf = RolloutBuffer(self.cfg.num_envs * self.cfg.steps_per_env, self.cfg.num_envs)
+        self.vec = aw_sim.VecEnv(self.cfg.num_envs, rank_threads, self.obs_h, self.obs_w)
+        self.buf = RolloutBuffer(
+            self.cfg.num_envs * self.cfg.steps_per_env,
+            self.cfg.num_envs,
+            self.obs_h,
+            self.obs_w,
+        )
 
-        # Slot assignments per env: 'self', 'pfsp', or 'greedy'
+        if self.is_main:
+            print(
+                f"[INFO] Map pool: {len(self.maps)} maps (stage<={self.cfg.map_stage}) | "
+                f"Dynamic canvas: {self.obs_h}x{self.obs_w} (action_dim={self.vec.action_dim}, gfeat={GLOBAL_FEAT_DIM})",
+                flush=True,
+            )
+
         self.env_kind: List[str] = ["self"] * self.cfg.num_envs
         self.env_learner_side = np.zeros(self.cfg.num_envs, dtype=np.int32)
         self.env_pfsp_slot = np.full(self.cfg.num_envs, -1, dtype=np.int32)
@@ -473,7 +498,6 @@ class Trainer:
         return bool(t.item())
 
     def sync_weights_from_rank0(self) -> None:
-        """Broadcast model parameters/buffers from rank 0 after external weight loads."""
         if not self.is_distributed:
             return
         for p in self.model.parameters():
@@ -482,7 +506,7 @@ class Trainer:
             dist.broadcast(b.data, src=0)
 
     # ------------------------------------------------------------------
-    # Schedules & environment management
+    # Schedules & dynamic match-setting domain randomization
     # ------------------------------------------------------------------
     def _current_shaping_alpha(self) -> float:
         frac = min(1.0, self.update_idx / max(1, self.cfg.total_updates))
@@ -494,15 +518,48 @@ class Trainer:
         ent = self.cfg.ent_coef + frac * (self.cfg.ent_coef_end - self.cfg.ent_coef)
         return lr, ent
 
-    def _make_env_cfg(self) -> aw_sim.EnvConfig:
+    def _make_env_cfg(self, map_idx: int) -> aw_sim.EnvConfig:
         alpha = self._current_shaping_alpha()
+        spec = self.maps[map_idx]
+        total_cap_props = self.map_cap_props[map_idx]
+
         ec = aw_sim.EnvConfig()
         ec.days_limit = self.cfg.days_limit
-        ec.capture_limit = self.cfg.capture_limit
+        ec.capture_limit = self.cfg.capture_limit if self.cfg.capture_limit > 0 else spec.capture_limit
+        ec.income_base = 1000
+        ec.starting_funds = -1  # Use map.initial_funds
+        ec.units_limit = 0
+        ec.powers_enabled = True
+        ec.base_weather = aw_sim.WEATHER_CLEAR
         ec.w_income = self.cfg.base_w_income * alpha
         ec.w_army = self.cfg.base_w_army * alpha
         ec.w_cap = self.cfg.base_w_cap * alpha
         ec.draw_reward = self.cfg.draw_reward
+
+        # Domain-randomize match settings in Stage 2/3 so the agent generalizes to challenger custom rules
+        if self.cfg.randomize_rules and self.cfg.map_stage >= 2:
+            if float(self.rng.random()) >= self.cfg.variant_rules_prob:
+                # 70% Standard competitive distribution
+                if self.cfg.capture_limit == 0 and total_cap_props >= 12 and float(self.rng.random()) < 0.35:
+                    frac_cap = float(self.rng.uniform(0.62, 0.78))
+                    ec.capture_limit = max(8, int(round(total_cap_props * frac_cap)))
+                ec.days_limit = int(self.rng.choice([30, 35, 40, 45, 50])) if self.cfg.map_stage >= 3 else self.cfg.days_limit
+            else:
+                # 30% Challenger custom-settings variants
+                if total_cap_props >= 10 and float(self.rng.random()) < 0.60:
+                    frac_cap = float(self.rng.uniform(0.55, 0.85))
+                    ec.capture_limit = max(6, int(round(total_cap_props * frac_cap)))
+                ec.days_limit = int(self.rng.choice([15, 20, 25, 30, 40, 50]))
+                if float(self.rng.random()) < 0.35:
+                    ec.income_base = int(self.rng.choice([1000, 1500, 2000]))
+                if float(self.rng.random()) < 0.30:
+                    ec.starting_funds = int(self.rng.choice([0, 1000, 2000, 3000, 5000]))
+                if float(self.rng.random()) < 0.20:
+                    ec.units_limit = int(self.rng.choice([20, 30, 40, 50]))
+                if float(self.rng.random()) < 0.15:
+                    ec.powers_enabled = False
+                if float(self.rng.random()) < 0.12:
+                    ec.base_weather = int(self.rng.choice([aw_sim.WEATHER_RAIN, aw_sim.WEATHER_SNOW]))
         return ec
 
     def _assign_env_slots(self) -> None:
@@ -547,7 +604,7 @@ class Trainer:
         m_idx = int(self.rng.integers(0, len(self.cpp_maps)))
         co0, co1 = self.co_sampler.sample(self.rng)
         self.env_learner_side[i] = int(self.rng.integers(0, 2))
-        self.vec.reset_env(i, self.cpp_maps[m_idx], co0, co1, self._make_env_cfg())
+        self.vec.reset_env(i, self.cpp_maps[m_idx], co0, co1, self._make_env_cfg(m_idx))
         self.buf.clear_env_cursors(i)
 
     # ------------------------------------------------------------------
@@ -587,7 +644,6 @@ class Trainer:
                     else:
                         greedy_idx.append(i)
 
-                # 1. Main learner batched forward pass
                 if learner_idx:
                     li = np.asarray(learner_idx, dtype=np.int64)
                     t_obs = torch.from_numpy(obs[li]).to(self.device, non_blocking=True)
@@ -618,7 +674,6 @@ class Trainer:
                             float(val_np[k]),
                         )
 
-                # 2. Frozen PFSP opponent batched forward passes
                 for slot, idxs in pfsp_groups.items():
                     pi = np.asarray(idxs, dtype=np.int64)
                     net = self.active_pfsp_nets[slot]
@@ -633,13 +688,11 @@ class Trainer:
                     for k, env_i in enumerate(idxs):
                         actions[env_i] = int(act_np[k])
 
-                # 3. GreedyBot CPU heuristic slots
                 for env_i in greedy_idx:
                     actions[env_i] = self.greedy.act(
                         obs[env_i], gfeat[env_i], co_ids[env_i], int(phases[env_i]), masks[env_i]
                     )
 
-                # Step all environments in C++ OpenMP batch
                 r_p0, _, dones, _, winners, _ = self.vec.step_batch(actions)
 
                 for i in range(n):
@@ -662,7 +715,6 @@ class Trainer:
                             local_pfsp_outcomes.append((self.active_pfsp_entries[self.env_pfsp_slot[i]].name, score))
                         self._reset_single_env(i)
 
-            # Bootstrap values from final observations
             obs_e, gf_e, co_e, ph_e, _, cur_e = self.vec.observe_batch()
             t_obs = torch.from_numpy(obs_e).to(self.device)
             t_gf = torch.from_numpy(gf_e).to(self.device)
@@ -718,7 +770,6 @@ class Trainer:
         n = self.buf.size
         valid_starts = [s for s in range(0, n, self.cfg.minibatch_size) if min(self.cfg.minibatch_size, n - s) >= 8]
 
-        # Synchronize minibatch count across ranks so every rank executes the exact same DDP backward count
         nb_t = torch.tensor([len(valid_starts)], dtype=torch.int64, device=self.device)
         self._all_reduce_tensor(nb_t, op=dist.ReduceOp.MIN)
         num_batches = int(nb_t.item())
@@ -741,7 +792,6 @@ class Trainer:
         val_old = self.buf.values[:n]
         err = ret - val_old
 
-        # Global explained variance & global advantage normalization across all ranks
         moments = torch.tensor(
             [
                 float(n),
@@ -817,7 +867,6 @@ class Trainer:
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
 
-                # Sync KL across all ranks so early stopping happens identically everywhere
                 if self.is_distributed:
                     dist.all_reduce(approx_kl_t, op=dist.ReduceOp.AVG)
                 approx_kl = approx_kl_t.item()
@@ -863,7 +912,7 @@ class Trainer:
         }
 
     # ------------------------------------------------------------------
-    # Checkpointing & transfer (rank-0 safe writes)
+    # Checkpointing & transfer (rank-0 safe writes, resolution-independent)
     # ------------------------------------------------------------------
     def save_checkpoint(self, filename: str = "latest.pt") -> Path:
         path = self.save_dir / filename
@@ -892,10 +941,8 @@ class Trainer:
         weights_only_transfer: bool = False,
         copy_league_from: Optional[str | Path] = None,
     ) -> None:
-        """Resume a run cleanly (or transfer weights into a new curriculum stage)."""
         ckpt_path = Path(ckpt_path)
 
-        # Only rank 0 copies league snapshots out of read-only /kaggle/input
         if self.is_main:
             src_league = Path(copy_league_from) if copy_league_from else (ckpt_path.parent / "league")
             if src_league.exists() and src_league.resolve() != self.league.league_dir.resolve():
@@ -924,7 +971,6 @@ class Trainer:
         self._barrier()
 
     def transfer_from(self, ckpt_path: str | Path) -> None:
-        """DDP-safe stage transfer: load weights on all ranks and seed ckpt_000000 once."""
         ckpt = torch.load(Path(ckpt_path), map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model_state"])
         if self.is_main:
@@ -933,9 +979,6 @@ class Trainer:
         self._broadcast_league_meta()
         self._refresh_active_pfsp()
 
-    # ------------------------------------------------------------------
-    # Main training loop
-    # ------------------------------------------------------------------
     def train(self) -> Dict[str, float]:
         session_start = time.monotonic()
         last_ckpt_time = session_start
@@ -960,7 +1003,6 @@ class Trainer:
                 **u_stats,
             }
 
-            # Add frozen snapshot to PFSP league (rank 0 writes, then broadcast metadata)
             if self.update_idx % self.cfg.league_save_every == 0:
                 if self.is_main:
                     self.league.add_checkpoint(self.model, self.update_idx)
@@ -969,7 +1011,6 @@ class Trainer:
                 if len(self.active_pfsp_nets) == 0:
                     self._refresh_active_pfsp()
 
-            # Canary eval vs GreedyBot (rank 0 only)
             if self.update_idx % self.cfg.eval_every == 0 or self.update_idx == self.cfg.total_updates:
                 if self.is_main:
                     eval_maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=False)
@@ -986,6 +1027,22 @@ class Trainer:
                         replay_path=rpath,
                     )
                     log_row.update(e_stats)
+
+                    ood_maps = get_eval_maps()
+                    if self.cfg.map_stage >= 3 and ood_maps:
+                        ood_stats = evaluate_vs_greedy(
+                            self.model,
+                            ood_maps,
+                            self.co_sampler,
+                            self.device,
+                            games=min(len(ood_maps), self.cfg.eval_games),
+                            days_limit=self.cfg.days_limit,
+                            capture_limit=self.cfg.capture_limit,
+                            seed=self.cfg.seed + 50000 + self.update_idx,
+                            replay_path=None,
+                        )
+                        log_row["ood_greedy_wr"] = ood_stats["greedy_wr"]
+
                     if e_stats["greedy_wr"] >= self.best_greedy_wr:
                         self.best_greedy_wr = e_stats["greedy_wr"]
                         self.save_checkpoint("best.pt")
@@ -1001,6 +1058,8 @@ class Trainer:
                     if "greedy_wr" in log_row
                     else ""
                 )
+                if "ood_greedy_wr" in log_row:
+                    eval_txt += f" | OOD={log_row['ood_greedy_wr']*100:.1f}%"
                 print(
                     f"[Upd {self.update_idx:4d}/{self.cfg.total_updates}] "
                     f"steps={self.global_steps:,} | sps={r_stats['rollout_sps']:,.0f} | "
