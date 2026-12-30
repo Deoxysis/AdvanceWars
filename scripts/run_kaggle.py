@@ -1,4 +1,5 @@
 from __future__ import annotations
+from aw_rl.train import cleanup_distributed
 
 import argparse
 import os
@@ -189,27 +190,35 @@ def main() -> None:
     tcfg = TrainConfig(**preset)
     trainer = Trainer(tcfg, mcfg)
 
-    if transfer_path is not None:
-        print(f"[INFO] Transferring model weights from {transfer_path} into fresh {args.stage}...", flush=True)
-        ckpt = torch.load(transfer_path, map_location=trainer.device, weights_only=False)
-        trainer.model.load_state_dict(ckpt["model_state"])
-        # Seed the new stage's PFSP league with the transferred policy as anchor ckpt_000000
-        trainer.league.add_checkpoint(trainer.model, 0)
-        trainer._refresh_active_pfsp()
-    elif resume_path is not None:
-        print(f"[INFO] Resuming {args.stage} from {resume_path}...", flush=True)
-        trainer.load_checkpoint(resume_path, weights_only_transfer=False)
-        print(
-            f"[INFO] Restored update={trainer.update_idx}/{tcfg.total_updates}, "
-            f"steps={trainer.global_steps:,}, league={len(trainer.league)}, "
-            f"best_greedy_wr={trainer.best_greedy_wr:.3f}",
-            flush=True,
-        )
-    else:
-        print(f"[INFO] Starting fresh {args.stage} in {save_dir} on {trainer.device}...", flush=True)
+    try:
+        if transfer_path is not None:
+            if trainer.is_main:
+                print(f"[INFO] Transferring model weights from {transfer_path} into fresh {args.stage}...", flush=True)
+            trainer.transfer_from(transfer_path)
+        elif resume_path is not None:
+            if trainer.is_main:
+                print(f"[INFO] Resuming {args.stage} from {resume_path}...", flush=True)
+            trainer.load_checkpoint(resume_path, weights_only_transfer=False)
+            if trainer.is_main:
+                print(
+                    f"[INFO] Restored update={trainer.update_idx}/{tcfg.total_updates}, "
+                    f"steps={trainer.global_steps:,}, league={len(trainer.league)}, "
+                    f"best_greedy_wr={trainer.best_greedy_wr:.3f}",
+                    flush=True,
+                )
+        else:
+            if trainer.is_main:
+                print(
+                    f"[INFO] Starting fresh {args.stage} in {save_dir} on {trainer.device} "
+                    f"(world_size={trainer.world_size})...",
+                    flush=True,
+                )
 
-    trainer.train()
-    print(f"[DONE] Saved latest checkpoint to {save_dir / 'latest.pt'}", flush=True)
+        trainer.train()
+        if trainer.is_main:
+            print(f"[DONE] Saved latest checkpoint to {save_dir / 'latest.pt'}", flush=True)
+    finally:
+        cleanup_distributed()
 
 
 if __name__ == "__main__":

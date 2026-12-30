@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shutil
@@ -10,7 +11,9 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 import aw_sim
 from .greedy_bot import GreedyBot
@@ -28,6 +31,61 @@ from .model import (
 from .viewer import ReplayRecorder, save_html_replay
 
 
+def get_dist_info() -> Tuple[int, int, int]:
+    """Return (rank, local_rank, world_size) from torchrun env vars or active process group."""
+    if dist.is_available() and dist.is_initialized():
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank % max(1, torch.cuda.device_count())))
+        return rank, local_rank, world_size
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    return rank, local_rank, world_size
+
+
+def init_distributed(timeout_minutes: int = 30) -> Tuple[int, int, int]:
+    """Initialize NCCL/Gloo process group when launched under torchrun (WORLD_SIZE > 1)."""
+    rank, local_rank, world_size = get_dist_info()
+    if world_size > 1 and not dist.is_initialized():
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if backend == "nccl":
+            torch.cuda.set_device(local_rank)
+        dist.init_process_group(
+            backend=backend,
+            timeout=datetime.timedelta(minutes=timeout_minutes),
+        )
+        rank, local_rank, world_size = get_dist_info()
+    return rank, local_rank, world_size
+
+
+def cleanup_distributed() -> None:
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
+
+
+class _DDPActionValueWrapper(nn.Module):
+    """Routes get_action_and_value through forward() so DDP backward hooks fire properly."""
+
+    def __init__(self, net: AdvanceWarsNet):
+        super().__init__()
+        self.net = net
+
+    def forward(
+        self,
+        obs: torch.Tensor,
+        gfeat: torch.Tensor,
+        co_ids: torch.Tensor,
+        phase: torch.Tensor,
+        mask: torch.Tensor,
+        action: Optional[torch.Tensor] = None,
+        deterministic: bool = False,
+    ):
+        return self.net.get_action_and_value(
+            obs, gfeat, co_ids, phase, mask, action=action, deterministic=deterministic
+        )
+
+
 @dataclass
 class TrainConfig:
     # Curriculum & ruleset
@@ -37,10 +95,10 @@ class TrainConfig:
     capture_limit: int = 0
     include_rot180: bool = True
 
-    # Environment & rollout sizing
+    # Environment & rollout sizing (per rank in DDP)
     num_envs: int = 64
     num_threads: int = 4
-    steps_per_env: int = 256       # Total env steps per update = num_envs * steps_per_env
+    steps_per_env: int = 256       # Per-rank env steps per update = num_envs * steps_per_env
     self_frac: float = 0.50        # Latest vs latest (both players learn)
     pfsp_frac: float = 0.375       # Latest vs active PFSP checkpoints
     greedy_frac: float = 0.125     # Latest vs GreedyBot sparring
@@ -59,9 +117,10 @@ class TrainConfig:
     ent_coef_end: float = 0.005
     max_grad_norm: float = 0.5
     ppo_epochs: int = 3
-    minibatch_size: int = 256
+    minibatch_size: int = 256      # Per-rank minibatch size (effective batch = minibatch_size * world_size)
     target_kl: float = 0.03
     use_amp: bool = True
+    ddp_find_unused_parameters: bool = True  # Safe when phase heads (e.g. silo/build) are absent in a batch
 
     # Zero-sum dense shaping annealing (alpha_start -> alpha_end over total_updates)
     shaping_alpha_start: float = 1.0
@@ -288,30 +347,74 @@ class Trainer:
         device: Optional[torch.device] = None,
     ):
         self.cfg = train_cfg
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.rank, self.local_rank, self.world_size = init_distributed()
+        self.is_distributed = self.world_size > 1
+        self.is_main = self.rank == 0
+
+        if device is not None:
+            self.device = device
+        elif torch.cuda.is_available():
+            if self.is_distributed:
+                torch.cuda.set_device(self.local_rank)
+                self.device = torch.device(f"cuda:{self.local_rank}")
+            else:
+                self.device = torch.device("cuda")
+        else:
+            self.device = torch.device("cpu")
+
         self.use_amp = self.cfg.use_amp and (self.device.type == "cuda")
 
-        torch.manual_seed(self.cfg.seed)
-        np.random.seed(self.cfg.seed)
-        self.rng = np.random.default_rng(self.cfg.seed)
+        # Keep PyTorch CPU threads from oversubscribing cores shared with VecEnv OpenMP
+        if self.is_distributed:
+            torch.set_num_threads(1)
+
+        # Distinct per-rank RNG seeds for independent rollouts; DDP syncs initial weights from rank 0
+        rank_seed = self.cfg.seed + 10007 * self.rank
+        torch.manual_seed(rank_seed)
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed(rank_seed)
+        np.random.seed(rank_seed)
+        self.rng = np.random.default_rng(rank_seed)
 
         self.save_dir = Path(self.cfg.save_dir)
-        self.save_dir.mkdir(parents=True, exist_ok=True)
+        if self.is_main:
+            self.save_dir.mkdir(parents=True, exist_ok=True)
+        self._barrier()
+
         self.replay_dir = self.save_dir / "replays"
         self.metrics_path = self.save_dir / "metrics.jsonl"
 
         self.model = AdvanceWarsNet(model_cfg or ModelConfig()).to(self.device)
+        self._av_wrapper = _DDPActionValueWrapper(self.model)
+        if self.is_distributed:
+            if self.device.type == "cuda":
+                self.ddp_model: nn.Module = DDP(
+                    self._av_wrapper,
+                    device_ids=[self.local_rank],
+                    output_device=self.local_rank,
+                    find_unused_parameters=self.cfg.ddp_find_unused_parameters,
+                )
+            else:
+                self.ddp_model = DDP(
+                    self._av_wrapper,
+                    find_unused_parameters=self.cfg.ddp_find_unused_parameters,
+                )
+        else:
+            self.ddp_model = self._av_wrapper
+
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.lr, eps=1e-5, weight_decay=1e-4)
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
 
         self.league = PFSPLeague(self.save_dir / "league", max_pool_size=30)
         self.co_sampler = COSampler(mode=self.cfg.co_mode)
-        self.greedy = GreedyBot(seed=self.cfg.seed + 999)
+        self.greedy = GreedyBot(seed=rank_seed + 999)
 
         self.maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=self.cfg.include_rot180)
         self.cpp_maps = [m.to_cpp() for m in self.maps]
 
-        self.vec = aw_sim.VecEnv(self.cfg.num_envs, self.cfg.num_threads)
+        # Split OpenMP threads across ranks so total threads stay within VM CPU budget
+        rank_threads = max(1, self.cfg.num_threads // self.world_size) if self.is_distributed else self.cfg.num_threads
+        self.vec = aw_sim.VecEnv(self.cfg.num_envs, rank_threads)
         self.buf = RolloutBuffer(self.cfg.num_envs * self.cfg.steps_per_env, self.cfg.num_envs)
 
         # Slot assignments per env: 'self', 'pfsp', or 'greedy'
@@ -330,6 +433,57 @@ class Trainer:
         for i in range(self.cfg.num_envs):
             self._reset_single_env(i)
 
+    # ------------------------------------------------------------------
+    # Distributed helpers
+    # ------------------------------------------------------------------
+    def _barrier(self) -> None:
+        if self.is_distributed:
+            dist.barrier()
+
+    def _all_reduce_tensor(self, t: torch.Tensor, op=dist.ReduceOp.SUM) -> torch.Tensor:
+        if self.is_distributed:
+            dist.all_reduce(t, op=op)
+        return t
+
+    def _broadcast_league_meta(self) -> None:
+        if not self.is_distributed:
+            return
+        payload = [self.league.state_dict() if self.is_main else None]
+        dist.broadcast_object_list(payload, src=0)
+        if not self.is_main and payload[0] is not None:
+            self.league.load_state_dict(payload[0])
+
+    def _sync_pfsp_outcomes(self, local_outcomes: List[Tuple[str, float]]) -> None:
+        if not self.is_distributed:
+            for name, score in local_outcomes:
+                self.league.record_outcome(name, score)
+            return
+        gathered: List[Optional[List[Tuple[str, float]]]] = [None for _ in range(self.world_size)]
+        dist.all_gather_object(gathered, local_outcomes)
+        for rank_outcomes in gathered:
+            if rank_outcomes:
+                for name, score in rank_outcomes:
+                    self.league.record_outcome(name, score)
+
+    def _broadcast_bool(self, flag: bool) -> bool:
+        if not self.is_distributed:
+            return flag
+        t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=self.device)
+        dist.broadcast(t, src=0)
+        return bool(t.item())
+
+    def sync_weights_from_rank0(self) -> None:
+        """Broadcast model parameters/buffers from rank 0 after external weight loads."""
+        if not self.is_distributed:
+            return
+        for p in self.model.parameters():
+            dist.broadcast(p.data, src=0)
+        for b in self.model.buffers():
+            dist.broadcast(b.data, src=0)
+
+    # ------------------------------------------------------------------
+    # Schedules & environment management
+    # ------------------------------------------------------------------
     def _current_shaping_alpha(self) -> float:
         frac = min(1.0, self.update_idx / max(1, self.cfg.total_updates))
         return self.cfg.shaping_alpha_start + frac * (self.cfg.shaping_alpha_end - self.cfg.shaping_alpha_start)
@@ -356,7 +510,6 @@ class Trainer:
         n_greedy = int(round(n * self.cfg.greedy_frac))
         n_pfsp = int(round(n * self.cfg.pfsp_frac)) if len(self.league) > 0 else 0
         n_self = max(1, n - n_greedy - n_pfsp)
-        # Re-normalize in case n is tiny
         while n_self + n_pfsp + n_greedy > n:
             if n_pfsp > 0:
                 n_pfsp -= 1
@@ -397,6 +550,9 @@ class Trainer:
         self.vec.reset_env(i, self.cpp_maps[m_idx], co0, co1, self._make_env_cfg())
         self.buf.clear_env_cursors(i)
 
+    # ------------------------------------------------------------------
+    # Rollout & PPO update
+    # ------------------------------------------------------------------
     def collect_rollout(self) -> Dict[str, float]:
         self.model.eval()
         self.buf.reset()
@@ -406,6 +562,7 @@ class Trainer:
         greedy_games = 0
         pfsp_wins = 0
         pfsp_games = 0
+        local_pfsp_outcomes: List[Tuple[str, float]] = []
 
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -413,7 +570,6 @@ class Trainer:
                 obs, gfeat, co_ids, phases, masks, cur_p = self.vec.observe_batch()
                 actions = np.zeros(n, dtype=np.int32)
 
-                # Partition envs by which policy acts on this micro-step
                 learner_idx: List[int] = []
                 pfsp_groups: Dict[int, List[int]] = {}
                 greedy_idx: List[int] = []
@@ -422,7 +578,11 @@ class Trainer:
                     kind = self.env_kind[i]
                     if kind == "self" or int(cur_p[i]) == int(self.env_learner_side[i]):
                         learner_idx.append(i)
-                    elif kind == "pfsp" and self.env_pfsp_slot[i] >= 0 and self.env_pfsp_slot[i] < len(self.active_pfsp_nets):
+                    elif (
+                        kind == "pfsp"
+                        and self.env_pfsp_slot[i] >= 0
+                        and self.env_pfsp_slot[i] < len(self.active_pfsp_nets)
+                    ):
                         pfsp_groups.setdefault(int(self.env_pfsp_slot[i]), []).append(i)
                     else:
                         greedy_idx.append(i)
@@ -446,9 +606,16 @@ class Trainer:
                         a = int(act_np[k])
                         actions[env_i] = a
                         self.buf.add(
-                            env_i, int(cur_p[env_i]),
-                            obs[env_i], gfeat[env_i], co_ids[env_i], int(phases[env_i]), masks[env_i],
-                            a, float(lp_np[k]), float(val_np[k]),
+                            env_i,
+                            int(cur_p[env_i]),
+                            obs[env_i],
+                            gfeat[env_i],
+                            co_ids[env_i],
+                            int(phases[env_i]),
+                            masks[env_i],
+                            a,
+                            float(lp_np[k]),
+                            float(val_np[k]),
                         )
 
                 # 2. Frozen PFSP opponent batched forward passes
@@ -474,7 +641,6 @@ class Trainer:
 
                 # Step all environments in C++ OpenMP batch
                 r_p0, _, dones, _, winners, _ = self.vec.step_batch(actions)
-                self.global_steps += n
 
                 for i in range(n):
                     done = bool(dones[i])
@@ -493,7 +659,7 @@ class Trainer:
                             pfsp_games += 1
                             if w == ls:
                                 pfsp_wins += 1
-                            self.league.record_outcome(self.active_pfsp_entries[self.env_pfsp_slot[i]].name, score)
+                            local_pfsp_outcomes.append((self.active_pfsp_entries[self.env_pfsp_slot[i]].name, score))
                         self._reset_single_env(i)
 
             # Bootstrap values from final observations
@@ -507,36 +673,99 @@ class Trainer:
             v_boot = v_boot_t.float().cpu().numpy()
 
         self.buf.compute_gae(v_boot, cur_e, self.cfg.gamma, self.cfg.gae_lambda)
+        self._sync_pfsp_outcomes(local_pfsp_outcomes)
+
         dt = time.perf_counter() - t0
+        local_steps = n * self.cfg.steps_per_env
+        stats = torch.tensor(
+            [
+                float(local_steps),
+                float(self.buf.size),
+                float(ep_finished),
+                float(greedy_wins),
+                float(greedy_games),
+                float(pfsp_wins),
+                float(pfsp_games),
+            ],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        self._all_reduce_tensor(stats, op=dist.ReduceOp.SUM)
+        dt_t = torch.tensor([dt], dtype=torch.float64, device=self.device)
+        self._all_reduce_tensor(dt_t, op=dist.ReduceOp.MAX)
+
+        total_steps = int(stats[0].item())
+        self.global_steps += total_steps
+        max_dt = float(dt_t.item())
+        g_wins, g_games = stats[3].item(), stats[4].item()
+        p_wins, p_games = stats[5].item(), stats[6].item()
+
         return {
-            "rollout_sec": dt,
-            "rollout_sps": (n * self.cfg.steps_per_env) / max(1e-6, dt),
-            "transitions": float(self.buf.size),
-            "ep_finished": float(ep_finished),
-            "train_greedy_wr": (greedy_wins / greedy_games) if greedy_games > 0 else float("nan"),
-            "train_pfsp_wr": (pfsp_wins / pfsp_games) if pfsp_games > 0 else float("nan"),
+            "rollout_sec": max_dt,
+            "rollout_sps": total_steps / max(1e-6, max_dt),
+            "transitions": float(stats[1].item()),
+            "ep_finished": float(stats[2].item()),
+            "train_greedy_wr": (g_wins / g_games) if g_games > 0 else float("nan"),
+            "train_pfsp_wr": (p_wins / p_games) if p_games > 0 else float("nan"),
         }
 
     def ppo_update(self) -> Dict[str, float]:
-        self.model.train()
+        self.ddp_model.train()
         lr, ent_coef = self._current_lr_and_ent()
         for pg in self.optimizer.param_groups:
             pg["lr"] = lr
 
         n = self.buf.size
-        if n == 0:
-            return {"pg_loss": 0.0, "v_loss": 0.0, "entropy": 0.0, "approx_kl": 0.0, "clipfrac": 0.0, "explained_var": 0.0}
+        valid_starts = [s for s in range(0, n, self.cfg.minibatch_size) if min(self.cfg.minibatch_size, n - s) >= 8]
+
+        # Synchronize minibatch count across ranks so every rank executes the exact same DDP backward count
+        nb_t = torch.tensor([len(valid_starts)], dtype=torch.int64, device=self.device)
+        self._all_reduce_tensor(nb_t, op=dist.ReduceOp.MIN)
+        num_batches = int(nb_t.item())
+
+        if num_batches == 0:
+            return {
+                "update_sec": 0.0,
+                "lr": lr,
+                "shaping_alpha": self._current_shaping_alpha(),
+                "pg_loss": 0.0,
+                "v_loss": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+                "clipfrac": 0.0,
+                "explained_var": 0.0,
+            }
 
         adv = self.buf.advantages[:n]
         ret = self.buf.returns[:n]
         val_old = self.buf.values[:n]
+        err = ret - val_old
 
-        # Explained variance of critic before update
-        var_y = float(np.var(ret))
-        explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(ret - val_old) / var_y)
+        # Global explained variance & global advantage normalization across all ranks
+        moments = torch.tensor(
+            [
+                float(n),
+                float(np.sum(adv, dtype=np.float64)),
+                float(np.sum(adv.astype(np.float64) ** 2)),
+                float(np.sum(ret, dtype=np.float64)),
+                float(np.sum(ret.astype(np.float64) ** 2)),
+                float(np.sum(err, dtype=np.float64)),
+                float(np.sum(err.astype(np.float64) ** 2)),
+            ],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        self._all_reduce_tensor(moments, op=dist.ReduceOp.SUM)
+        tot_n = max(1.0, moments[0].item())
+        adv_mean = moments[1].item() / tot_n
+        adv_var = max(0.0, moments[2].item() / tot_n - adv_mean * adv_mean)
+        ret_mean = moments[3].item() / tot_n
+        var_y = max(0.0, moments[4].item() / tot_n - ret_mean * ret_mean)
+        err_mean = moments[5].item() / tot_n
+        var_err = max(0.0, moments[6].item() / tot_n - err_mean * err_mean)
+        explained_var = 0.0 if var_y < 1e-8 else float(1.0 - var_err / var_y)
 
-        # Normalize advantages across the rollout
-        adv_norm = (adv - adv.mean()) / (adv.std() + 1e-8)
+        adv_norm = ((adv - adv_mean) / (np.sqrt(adv_var) + 1e-8)).astype(np.float32, copy=False)
 
         pg_losses, v_losses, entropies, kls, clipfracs = [], [], [], [], []
         t0 = time.perf_counter()
@@ -544,10 +773,9 @@ class Trainer:
 
         for _ in range(self.cfg.ppo_epochs):
             perm = self.rng.permutation(n)
-            for start in range(0, n, self.cfg.minibatch_size):
+            for bi in range(num_batches):
+                start = valid_starts[bi]
                 mb = perm[start : start + self.cfg.minibatch_size]
-                if len(mb) < 8:
-                    continue
 
                 b_obs = torch.from_numpy(self.buf.obs[mb]).to(self.device, dtype=torch.float32, non_blocking=True)
                 b_gf = torch.from_numpy(self.buf.gfeat[mb]).to(self.device, non_blocking=True)
@@ -562,7 +790,7 @@ class Trainer:
 
                 self.optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(self.device.type, dtype=torch.float16, enabled=self.use_amp):
-                    _, new_lp, entropy, new_val = self.model.get_action_and_value(
+                    _, new_lp, entropy, new_val = self.ddp_model(
                         b_obs, b_gf, b_co, b_ph, b_mk, action=b_act
                     )
 
@@ -570,14 +798,13 @@ class Trainer:
                 ratio = log_ratio.exp()
 
                 with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                    clipfrac = ((ratio - 1.0).abs() > self.cfg.clip_coef).float().mean().item()
+                    approx_kl_t = ((ratio - 1.0) - log_ratio).mean()
+                    clipfrac_t = ((ratio - 1.0).abs() > self.cfg.clip_coef).float().mean()
 
                 pg_loss1 = -b_adv * ratio
                 pg_loss2 = -b_adv * torch.clamp(ratio, 1.0 - self.cfg.clip_coef, 1.0 + self.cfg.clip_coef)
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-                # Clipped value loss prevents critic blowup on sparse terminal rewards
                 v_clipped = b_old_v + torch.clamp(new_val - b_old_v, -self.cfg.clip_coef, self.cfg.clip_coef)
                 v_loss = 0.5 * torch.max((new_val - b_ret) ** 2, (v_clipped - b_ret) ** 2).mean()
 
@@ -590,11 +817,16 @@ class Trainer:
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
 
+                # Sync KL across all ranks so early stopping happens identically everywhere
+                if self.is_distributed:
+                    dist.all_reduce(approx_kl_t, op=dist.ReduceOp.AVG)
+                approx_kl = approx_kl_t.item()
+
                 pg_losses.append(pg_loss.item())
                 v_losses.append(v_loss.item())
                 entropies.append(ent_loss.item())
                 kls.append(approx_kl)
-                clipfracs.append(clipfrac)
+                clipfracs.append(clipfrac_t.item())
 
                 if self.cfg.target_kl > 0 and approx_kl > 1.5 * self.cfg.target_kl:
                     early_stop = True
@@ -602,20 +834,41 @@ class Trainer:
             if early_stop:
                 break
 
+        dt = time.perf_counter() - t0
+        metrics = torch.tensor(
+            [
+                float(np.mean(pg_losses)) if pg_losses else 0.0,
+                float(np.mean(v_losses)) if v_losses else 0.0,
+                float(np.mean(entropies)) if entropies else 0.0,
+                float(np.mean(kls)) if kls else 0.0,
+                float(np.mean(clipfracs)) if clipfracs else 0.0,
+                dt,
+            ],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        if self.is_distributed:
+            dist.all_reduce(metrics, op=dist.ReduceOp.AVG)
+
         return {
-            "update_sec": time.perf_counter() - t0,
+            "update_sec": float(metrics[5].item()),
             "lr": lr,
             "shaping_alpha": self._current_shaping_alpha(),
-            "pg_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
-            "v_loss": float(np.mean(v_losses)) if v_losses else 0.0,
-            "entropy": float(np.mean(entropies)) if entropies else 0.0,
-            "approx_kl": float(np.mean(kls)) if kls else 0.0,
-            "clipfrac": float(np.mean(clipfracs)) if clipfracs else 0.0,
+            "pg_loss": float(metrics[0].item()),
+            "v_loss": float(metrics[1].item()),
+            "entropy": float(metrics[2].item()),
+            "approx_kl": float(metrics[3].item()),
+            "clipfrac": float(metrics[4].item()),
             "explained_var": explained_var,
         }
 
+    # ------------------------------------------------------------------
+    # Checkpointing & transfer (rank-0 safe writes)
+    # ------------------------------------------------------------------
     def save_checkpoint(self, filename: str = "latest.pt") -> Path:
         path = self.save_dir / filename
+        if not self.is_main:
+            return path
         tmp = self.save_dir / f"{filename}.tmp"
         payload = {
             "model_cfg": self.model.cfg.to_dict(),
@@ -641,16 +894,19 @@ class Trainer:
     ) -> None:
         """Resume a run cleanly (or transfer weights into a new curriculum stage)."""
         ckpt_path = Path(ckpt_path)
+
+        # Only rank 0 copies league snapshots out of read-only /kaggle/input
+        if self.is_main:
+            src_league = Path(copy_league_from) if copy_league_from else (ckpt_path.parent / "league")
+            if src_league.exists() and src_league.resolve() != self.league.league_dir.resolve():
+                self.league.league_dir.mkdir(parents=True, exist_ok=True)
+                for f in src_league.glob("*.pt"):
+                    dst = self.league.league_dir / f.name
+                    if not dst.exists():
+                        shutil.copy2(f, dst)
+        self._barrier()
+
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
-
-        # Copy league checkpoints into current save_dir if resuming from read-only Kaggle /kaggle/input
-        src_league = Path(copy_league_from) if copy_league_from else (ckpt_path.parent / "league")
-        if src_league.exists() and src_league.resolve() != self.league.league_dir.resolve():
-            for f in src_league.glob("*.pt"):
-                dst = self.league.league_dir / f.name
-                if not dst.exists():
-                    shutil.copy2(f, dst)
-
         self.model.load_state_dict(ckpt["model_state"])
         if not weights_only_transfer:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
@@ -661,10 +917,25 @@ class Trainer:
             self.elapsed_train_secs = float(ckpt.get("elapsed_train_secs", 0.0))
             self.best_greedy_wr = float(ckpt.get("best_greedy_wr", -1.0))
 
-        if "league_meta" in ckpt:
+        if "league_meta" in ckpt and not weights_only_transfer:
             self.league.load_state_dict(ckpt["league_meta"])
             self._refresh_active_pfsp()
 
+        self._barrier()
+
+    def transfer_from(self, ckpt_path: str | Path) -> None:
+        """DDP-safe stage transfer: load weights on all ranks and seed ckpt_000000 once."""
+        ckpt = torch.load(Path(ckpt_path), map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ckpt["model_state"])
+        if self.is_main:
+            self.league.add_checkpoint(self.model, 0)
+        self._barrier()
+        self._broadcast_league_meta()
+        self._refresh_active_pfsp()
+
+    # ------------------------------------------------------------------
+    # Main training loop
+    # ------------------------------------------------------------------
     def train(self) -> Dict[str, float]:
         session_start = time.monotonic()
         last_ckpt_time = session_start
@@ -689,62 +960,79 @@ class Trainer:
                 **u_stats,
             }
 
-            # Add frozen snapshot to PFSP league
+            # Add frozen snapshot to PFSP league (rank 0 writes, then broadcast metadata)
             if self.update_idx % self.cfg.league_save_every == 0:
-                self.league.add_checkpoint(self.model, self.update_idx)
+                if self.is_main:
+                    self.league.add_checkpoint(self.model, self.update_idx)
+                self._barrier()
+                self._broadcast_league_meta()
                 if len(self.active_pfsp_nets) == 0:
                     self._refresh_active_pfsp()
 
-            # Canary eval vs GreedyBot
+            # Canary eval vs GreedyBot (rank 0 only)
             if self.update_idx % self.cfg.eval_every == 0 or self.update_idx == self.cfg.total_updates:
-                eval_maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=False)
-                rpath = self.replay_dir / f"eval_upd_{self.update_idx:06d}.html"
-                e_stats = evaluate_vs_greedy(
-                    self.model,
-                    eval_maps,
-                    self.co_sampler,
-                    self.device,
-                    games=self.cfg.eval_games,
-                    days_limit=self.cfg.days_limit,
-                    capture_limit=self.cfg.capture_limit,
-                    seed=self.cfg.seed + self.update_idx,
-                    replay_path=rpath,
+                if self.is_main:
+                    eval_maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=False)
+                    rpath = self.replay_dir / f"eval_upd_{self.update_idx:06d}.html"
+                    e_stats = evaluate_vs_greedy(
+                        self.model,
+                        eval_maps,
+                        self.co_sampler,
+                        self.device,
+                        games=self.cfg.eval_games,
+                        days_limit=self.cfg.days_limit,
+                        capture_limit=self.cfg.capture_limit,
+                        seed=self.cfg.seed + self.update_idx,
+                        replay_path=rpath,
+                    )
+                    log_row.update(e_stats)
+                    if e_stats["greedy_wr"] >= self.best_greedy_wr:
+                        self.best_greedy_wr = e_stats["greedy_wr"]
+                        self.save_checkpoint("best.pt")
+                self._barrier()
+
+            if self.is_main:
+                clean_row = {k: (None if isinstance(v, float) and np.isnan(v) else v) for k, v in log_row.items()}
+                with self.metrics_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(clean_row) + "\n")
+
+                eval_txt = (
+                    f" | EvalGreedy={log_row['greedy_wr']*100:.1f}% (avgDay={log_row['greedy_avg_days']:.1f})"
+                    if "greedy_wr" in log_row
+                    else ""
                 )
-                log_row.update(e_stats)
-                if e_stats["greedy_wr"] >= self.best_greedy_wr:
-                    self.best_greedy_wr = e_stats["greedy_wr"]
-                    self.save_checkpoint("best.pt")
-
-            # Log JSONL & concise stdout line
-            clean_row = {k: (None if isinstance(v, float) and np.isnan(v) else v) for k, v in log_row.items()}
-            with self.metrics_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(clean_row) + "\n")
-
-            eval_txt = (
-                f" | EvalGreedy={log_row['greedy_wr']*100:.1f}% (avgDay={log_row['greedy_avg_days']:.1f})"
-                if "greedy_wr" in log_row
-                else ""
-            )
-            print(
-                f"[Upd {self.update_idx:4d}/{self.cfg.total_updates}] "
-                f"steps={self.global_steps:,} | sps={r_stats['rollout_sps']:,.0f} | "
-                f"pg={u_stats['pg_loss']:+.4f} vf={u_stats['v_loss']:.4f} "
-                f"ent={u_stats['entropy']:.3f} kl={u_stats['approx_kl']:.4f} "
-                f"ev={u_stats['explained_var']:.3f} alpha={u_stats['shaping_alpha']:.2f} "
-                f"pool={len(self.league)}{eval_txt}",
-                flush=True,
-            )
+                print(
+                    f"[Upd {self.update_idx:4d}/{self.cfg.total_updates}] "
+                    f"steps={self.global_steps:,} | sps={r_stats['rollout_sps']:,.0f} | "
+                    f"pg={u_stats['pg_loss']:+.4f} vf={u_stats['v_loss']:.4f} "
+                    f"ent={u_stats['entropy']:.3f} kl={u_stats['approx_kl']:.4f} "
+                    f"ev={u_stats['explained_var']:.3f} alpha={u_stats['shaping_alpha']:.2f} "
+                    f"pool={len(self.league)}{eval_txt}",
+                    flush=True,
+                )
             last_log = log_row
 
             now = time.monotonic()
-            if (now - last_ckpt_time) >= self.cfg.checkpoint_every_min * 60.0:
+            if self.is_main and (now - last_ckpt_time) >= self.cfg.checkpoint_every_min * 60.0:
                 self.save_checkpoint("latest.pt")
                 last_ckpt_time = now
 
-            if self.cfg.max_wall_minutes > 0 and (now - session_start) >= self.cfg.max_wall_minutes * 60.0:
-                print(f"[INFO] Hit max_wall_minutes={self.cfg.max_wall_minutes}; saving & exiting cleanly.", flush=True)
-                self.save_checkpoint("latest.pt")
+            hit_wall = (
+                self.is_main
+                and self.cfg.max_wall_minutes > 0
+                and (now - session_start) >= self.cfg.max_wall_minutes * 60.0
+            )
+            if self._broadcast_bool(hit_wall):
+                if self.is_main:
+                    print(
+                        f"[INFO] Hit max_wall_minutes={self.cfg.max_wall_minutes}; saving & exiting cleanly.",
+                        flush=True,
+                    )
+                    self.save_checkpoint("latest.pt")
+                self._barrier()
                 return last_log
 
-        self.save_checkpoint("latest.pt")
+        if self.is_main:
+            self.save_checkpoint("latest.pt")
+        self._barrier()
         return last_log
