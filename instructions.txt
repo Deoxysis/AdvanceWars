@@ -1,0 +1,5 @@
+# Test end-to-end immediately with GreedyBot:
+uv run python scripts/awbw_bot_server.py --checkpoint greedy
+
+# Or load your trained checkpoint:
+uv run python scripts/awbw_bot_server.py --checkpoint runs/aw_ppo/best.pt
