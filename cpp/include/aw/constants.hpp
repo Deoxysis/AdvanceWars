@@ -205,7 +205,7 @@ constexpr std::array<UnitSpec, NUM_UNITS> UNIT_SPECS = {{
     {"Cruiser",   18000, 6, 9, 99, 1, 3, 1, 1, MoveType::SEA,    TerrainType::PORT,    2, CargoClass::COPTER,      UF::NAVAL | UF::DIRECT | UF::TRANSPORT},
     {"Lander",    12000, 6, 0, 99, 1, 1, 0, 0, MoveType::LANDER, TerrainType::PORT,    2, CargoClass::LAND,        UF::NAVAL | UF::TRANSPORT},
     {"Sub",       20000, 5, 6, 60, 1, 5, 1, 1, MoveType::SEA,    TerrainType::PORT,    0, CargoClass::NONE,        UF::NAVAL | UF::DIRECT | UF::CAN_SUBMERGE},
-    {"BlackBoat",  7500, 7, 0, 60, 1, 1, 0, 0, MoveType::LANDER, TerrainType::PORT,    2, CargoClass::FOOTSOLDIER, UF::NAVAL | UF::TRANSPORT | UF::CAN_REPAIR},
+    {"BlackBoat",  7500, 7, 0, 50, 1, 1, 0, 0, MoveType::LANDER, TerrainType::PORT,    2, CargoClass::FOOTSOLDIER, UF::NAVAL | UF::TRANSPORT | UF::CAN_REPAIR},
     {"Carrier",   30000, 5, 9, 99, 1, 4, 3, 8, MoveType::SEA,    TerrainType::PORT,    2, CargoClass::AIR,         UF::NAVAL | UF::INDIRECT | UF::TRANSPORT}
 }};
 

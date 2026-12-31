@@ -34,6 +34,10 @@ public:
     int obs_h = MAX_MAP_H;
     int obs_w = MAX_MAP_W;
 
+    // Multi-unload & AWBW post-act boost-unload transient state (copied automatically by clone())
+    bool unload_only_mode = false;
+    std::array<uint8_t, MAX_TILES> boost_unload_ready{};
+
     // Cached internal masks for the current micro-step so mask query + step validation stay fast
     std::array<uint8_t, MAX_TILES> cached_stop{};
     std::array<uint8_t, MAX_TILES> cached_cost{};
@@ -102,6 +106,9 @@ public:
 
         cfg = config;
         st = GameState{};
+        unload_only_mode = false;
+        boost_unload_ready.fill(0);
+
         st.height         = map.height;
         st.width          = map.width;
         st.days_limit     = cfg.days_limit;
@@ -326,7 +333,11 @@ public:
                     p_hp[o]   = static_cast<float>(u.hp) / 100.0f;
                     p_ammo[o] = us.max_ammo > 0 ? static_cast<float>(u.ammo) / us.max_ammo : 0.0f;
                     p_fuel[o] = us.max_fuel > 0 ? static_cast<float>(u.fuel) / us.max_fuel : 0.0f;
-                    if (u.owner == me && u.already_acted == 0) p_ready[o] = 1.0f;
+                    if (u.owner == me &&
+                        (u.already_acted == 0 ||
+                         (boost_unload_ready[i] != 0 && u.cargo_count > 0 && has_any_valid_unload(i, i)))) {
+                        p_ready[o] = 1.0f;
+                    }
                     if (u.submerged) p_sub[o] = 1.0f;
                     if (u.cargo_count > 0) p_cargo[o] = static_cast<float>(u.cargo_count) / 2.0f;
                 }
@@ -411,10 +422,56 @@ public:
     }
 
 private:
+    // Shared AWBW unload legality check:
+    //  - Transport tile dst_idx MUST be passable for the passenger's MoveType
+    //    (e.g. Lander/Black Boat must be on Shoal/Port/HQ/Lab, T-Copter cannot drop from Sea/Reef,
+    //     Cruiser/Carrier can drop air units from Sea/Reef/Port).
+    //  - Adjacent drop tile nidx MUST be empty (or vacated actor_idx) and passable for passenger.
+    bool scan_unload_actions(int actor_idx, int dst_idx, std::array<uint8_t, ACTION_DIM>* out_mask) const {
+        const Unit& u = st.units[actor_idx];
+        if (u.empty() || u.cargo_count == 0) return false;
+        const auto& ps = st.players[u.owner];
+        const int dy = tile_y(dst_idx);
+        const int dx = tile_x(dst_idx);
+        const bool stayed = (dst_idx == actor_idx);
+        bool any = false;
+
+        for (int slot = 0; slot < u.cargo_count; ++slot) {
+            const auto& cu = u.cargo[slot];
+            const auto& cs = UNIT_SPECS[static_cast<size_t>(cu.type)];
+            // AWBW rule: transport must sit on a tile passable by the disembarking passenger
+            if (effective_terrain_cost(st.terrain[dst_idx], cs.move_type, st.weather, ps.co, ps.power) == IMPASSABLE) {
+                continue;
+            }
+            const int base = (slot == 0) ? ORD_UNLOAD0_BASE : ORD_UNLOAD1_BASE;
+            for (int d = 0; d < 4; ++d) {
+                const int ny = dy + DIR_DY[d], nx = dx + DIR_DX[d];
+                if (!st.in_bounds(ny, nx)) continue;
+                const int nidx = tile_idx(ny, nx);
+                const bool free_tile = st.units[nidx].empty() || (nidx == actor_idx && !stayed);
+                if (!free_tile) continue;
+                const uint8_t mc = effective_terrain_cost(
+                    st.terrain[nidx], cs.move_type, st.weather, ps.co, ps.power
+                );
+                if (mc != IMPASSABLE) {
+                    if (out_mask) (*out_mask)[base + d] = 1;
+                    any = true;
+                }
+            }
+        }
+        return any;
+    }
+
+    bool has_any_valid_unload(int actor_idx, int dst_idx) const {
+        return scan_unload_actions(actor_idx, dst_idx, nullptr);
+    }
+
     void finish_game(uint8_t winner, VictoryReason reason) {
         st.game_over = true;
         st.winner = winner;
         st.victory_reason = reason;
+        unload_only_mode = false;
+        boost_unload_ready.fill(0);
         action_mask.fill(0);
     }
 
@@ -442,6 +499,8 @@ private:
         st.phase = Phase::SELECT_ACTOR;
         st.selected_actor = -1;
         st.selected_dest  = -1;
+        unload_only_mode = false;
+        boost_unload_ready.fill(0);
 
         // Track whether this is player p's very first turn (Day 1 for both P0 and P1)
         bool is_player_first_turn = first_turn;
@@ -475,7 +534,11 @@ private:
         const auto& co_spec = CO_SPECS[static_cast<size_t>(st.players[p].co)];
 
         if (!is_player_first_turn) {
-            // 1. Property repairs & refuels (runs before fuel-out crash checks)
+            // Track units standing on a compatible owned repair property (exempt from daily fuel drain)
+            std::array<uint8_t, MAX_TILES> on_repair_prop{};
+
+            // 1. Property repairs & refuels (AWBW: HQ/City/Base for land, Airport for air, Port for sea;
+            //    Comm Towers & Labs do NOT repair or resupply)
             for (int y = 0; y < st.height; ++y) {
                 for (int x = 0; x < st.width; ++x) {
                     const int i = tile_idx(y, x);
@@ -489,13 +552,13 @@ private:
                         if (has_flag(u.type, UF::AIR) && t == TerrainType::AIRPORT) can_repair = true;
                         else if (has_flag(u.type, UF::NAVAL) && t == TerrainType::PORT) can_repair = true;
                         else if (!has_flag(u.type, UF::AIR) && !has_flag(u.type, UF::NAVAL) &&
-                                 (t == TerrainType::HQ || t == TerrainType::CITY || t == TerrainType::BASE ||
-                                  t == TerrainType::COMM_TOWER || t == TerrainType::LAB)) {
+                                 (t == TerrainType::HQ || t == TerrainType::CITY || t == TerrainType::BASE)) {
                             can_repair = true;
                         }
                     }
 
                     if (can_repair) {
+                        on_repair_prop[i] = 1;
                         u.ammo = us.max_ammo;
                         u.fuel = us.max_fuel;
                         const int cur_vhp = visual_hp(u.hp);
@@ -516,34 +579,16 @@ private:
                                 u.hp = static_cast<uint8_t>(std::min(MAX_HP, static_cast<int>(u.hp) + healed_vhp * 10));
                             }
                         }
-                    } else {
-                        // Daily fuel upkeep for Air & Naval units
-                        int upkeep = us.fuel_per_day;
-                        if (has_flag(u.type, UF::AIR)) {
-                            upkeep = std::max(0, upkeep - co_spec.air_fuel_reduction);
-                        }
-                        if (u.type == UnitType::SUB && u.submerged) {
-                            upkeep = 5;
-                        }
-                        if (upkeep > 0) {
-                            if (u.fuel <= upkeep) {
-                                if (has_flag(u.type, UF::AIR) || (u.type == UnitType::SUB && u.submerged)) {
-                                    u.clear(); // Crash / sink out of fuel
-                                    continue;
-                                }
-                                u.fuel = 0;
-                            } else {
-                                u.fuel = static_cast<uint8_t>(u.fuel - upkeep);
-                            }
-                        }
                     }
                 }
             }
 
-            // 2. Auto-supply from APCs & Carriers (refill adjacent friendly units & carried air)
+            // 2. Auto-supply from APCs, Cruisers & Carriers BEFORE daily fuel upkeep
+            //    (AWBW: units adjacent to APC survive on 0 fuel; Carriers & Cruisers resupply ammo/fuel ONLY, no HP repair)
             for (int y = 0; y < st.height; ++y) {
                 for (int x = 0; x < st.width; ++x) {
-                    const Unit& u = st.units[tile_idx(y, x)];
+                    const int i = tile_idx(y, x);
+                    Unit& u = st.units[i];
                     if (u.empty() || u.owner != p) continue;
                     if (has_flag(u.type, UF::CAN_SUPPLY)) {
                         for (int d = 0; d < 4; ++d) {
@@ -557,23 +602,49 @@ private:
                             }
                         }
                     }
-                    if (u.type == UnitType::CARRIER && u.cargo_count > 0) {
-                        Unit& mut_c = st.units[tile_idx(y, x)];
-                        for (int k = 0; k < mut_c.cargo_count; ++k) {
-                            auto& cu = mut_c.cargo[k];
+                    if ((u.type == UnitType::CARRIER || u.type == UnitType::CRUISER) && u.cargo_count > 0) {
+                        for (int k = 0; k < u.cargo_count; ++k) {
+                            auto& cu = u.cargo[k];
                             const auto& cs = UNIT_SPECS[static_cast<size_t>(cu.type)];
                             cu.ammo = cs.max_ammo;
                             cu.fuel = cs.max_fuel;
-                            if (visual_hp(cu.hp) < 10) {
-                                cu.hp = static_cast<uint8_t>(std::min(MAX_HP, static_cast<int>(cu.hp) + 20));
+                        }
+                    }
+                }
+            }
+
+            // 3. Daily fuel upkeep for Air & Naval units not on a compatible repair property
+            //    (AWBW: both Air and Naval units crash/sink when fuel reaches 0)
+            for (int y = 0; y < st.height; ++y) {
+                for (int x = 0; x < st.width; ++x) {
+                    const int i = tile_idx(y, x);
+                    Unit& u = st.units[i];
+                    if (u.empty() || u.owner != p || on_repair_prop[i]) continue;
+
+                    const auto& us = UNIT_SPECS[static_cast<size_t>(u.type)];
+                    int upkeep = us.fuel_per_day;
+                    if (has_flag(u.type, UF::AIR)) {
+                        upkeep = std::max(0, upkeep - co_spec.air_fuel_reduction);
+                    }
+                    if (u.type == UnitType::SUB && u.submerged) {
+                        upkeep = 5;
+                    }
+                    if (upkeep > 0) {
+                        if (u.fuel <= upkeep) {
+                            if (has_flag(u.type, UF::AIR) || has_flag(u.type, UF::NAVAL)) {
+                                u.clear(); // Crash / sink out of fuel
+                                continue;
                             }
+                            u.fuel = 0;
+                        } else {
+                            u.fuel = static_cast<uint8_t>(u.fuel - upkeep);
                         }
                     }
                 }
             }
         }
 
-        // 3. Reset readiness (respecting Von Bolt stun)
+        // 4. Reset readiness (respecting Von Bolt stun)
         for (int y = 0; y < st.height; ++y) {
             for (int x = 0; x < st.width; ++x) {
                 Unit& u = st.units[tile_idx(y, x)];
@@ -606,7 +677,9 @@ private:
                     const int i = tile_idx(y, x);
                     const Unit& u = st.units[i];
                     if (!u.empty()) {
-                        if (u.owner == p && u.already_acted == 0) {
+                        if (u.owner == p &&
+                            (u.already_acted == 0 ||
+                             (boost_unload_ready[i] != 0 && u.cargo_count > 0 && has_any_valid_unload(i, i)))) {
                             action_mask[i] = 1;
                         }
                     } else {
@@ -668,6 +741,14 @@ private:
         // WAIT is always legal on an empty stop tile (or self)
         action_mask[ORD_WAIT] = 1;
 
+        // UNLOAD cargo slot 0 / slot 1 (enforces embark/disembark terrain + HQ Black Boat boosting)
+        scan_unload_actions(st.selected_actor, dst, &action_mask);
+
+        // Mid-multi-unload (2nd cargo drop) or post-act boost-unload: only UNLOAD + WAIT are legal
+        if (unload_only_mode) {
+            return;
+        }
+
         // ATTACK targets (indirects must stay put)
         const bool can_fire = has_flag(u.type, UF::DIRECT) ||
                               (has_flag(u.type, UF::INDIRECT) && stayed);
@@ -721,26 +802,6 @@ private:
             action_mask[ORD_LAUNCH_SILO] = 1;
         }
 
-        // UNLOAD cargo slot 0 / slot 1 (supports HQ Black Boat boosting!)
-        for (int slot = 0; slot < u.cargo_count; ++slot) {
-            const auto& cu = u.cargo[slot];
-            const auto& cs = UNIT_SPECS[static_cast<size_t>(cu.type)];
-            const int base = (slot == 0) ? ORD_UNLOAD0_BASE : ORD_UNLOAD1_BASE;
-            for (int d = 0; d < 4; ++d) {
-                const int ny = dy + DIR_DY[d], nx = dx + DIR_DX[d];
-                if (!st.in_bounds(ny, nx)) continue;
-                const int nidx = tile_idx(ny, nx);
-                const bool free_tile = st.units[nidx].empty() || (nidx == st.selected_actor && !stayed);
-                if (!free_tile) continue;
-                const uint8_t mc = effective_terrain_cost(
-                    st.terrain[nidx], cs.move_type, st.weather, ps.co, ps.power
-                );
-                if (mc != IMPASSABLE) {
-                    action_mask[base + d] = 1;
-                }
-            }
-        }
-
         // BLACK BOAT REPAIR adjacent friendly unit (1 HP + free ammo/fuel refill)
         if (has_flag(u.type, UF::CAN_REPAIR)) {
             for (int d = 0; d < 4; ++d) {
@@ -774,8 +835,17 @@ private:
         }
         st.selected_actor = action;
         if (!st.units[action].empty()) {
-            st.phase = Phase::SELECT_DEST;
+            if (st.units[action].already_acted != 0 && boost_unload_ready[action] != 0) {
+                // Post-act transport boost-unload: cannot move/attack/repair, go straight to UNLOAD/WAIT
+                st.selected_dest = action;
+                unload_only_mode = true;
+                st.phase = Phase::SELECT_ORDER;
+            } else {
+                unload_only_mode = false;
+                st.phase = Phase::SELECT_DEST;
+            }
         } else {
+            unload_only_mode = false;
             st.phase = Phase::BUILD_UNIT;
         }
     }
@@ -805,6 +875,10 @@ private:
                 target.cargo[target.cargo_count++] = CargoUnit{
                     mover.type, mover.hp, mover.ammo, mover.fuel
                 };
+                // AWBW free-action boosting: even an already-acted transport can unload freshly loaded cargo
+                if (target.already_acted != 0) {
+                    boost_unload_ready[dst] = 1;
+                }
                 st.units[src].clear();
             } else {
                 // AWBW JOIN (preserves st.capture_progress[dst] for join-capping!)
@@ -872,23 +946,49 @@ private:
         if (action == ORD_LAUNCH_SILO) {
             commit_move(src, dst);
             st.capture_progress[dst] = 0;
+            unload_only_mode = false;
             st.phase = Phase::SILO_TARGET;
             return;
         }
 
-        commit_move(src, dst);
+        if (!unload_only_mode) {
+            commit_move(src, dst);
+        }
         Unit& u = st.units[dst];
         u.already_acted = 1;
+
+        const bool is_unload0 = (action >= ORD_UNLOAD0_BASE && action < ORD_UNLOAD0_BASE + 4);
+        const bool is_unload1 = (action >= ORD_UNLOAD1_BASE && action < ORD_UNLOAD1_BASE + 4);
+
+        if (is_unload0 || is_unload1) {
+            st.capture_progress[dst] = 0;
+            const int slot = is_unload0 ? 0 : 1;
+            const int dir  = is_unload0 ? (action - ORD_UNLOAD0_BASE) : (action - ORD_UNLOAD1_BASE);
+            unload_cargo(u, dst, slot, dir);
+
+            // AWBW 2-cargo multi-unload: if a 2nd unit remains and a valid adjacent drop tile exists,
+            // stay in SELECT_ORDER (unload_only_mode) so the transport can drop the 2nd unit or WAIT.
+            if (u.cargo_count > 0 && has_any_valid_unload(dst, dst)) {
+                st.selected_actor = dst;
+                st.selected_dest  = dst;
+                unload_only_mode  = true;
+                st.phase          = Phase::SELECT_ORDER;
+                check_victory_after_action();
+                return;
+            }
+
+            boost_unload_ready[dst] = 0;
+            unload_only_mode        = false;
+            st.selected_actor       = -1;
+            st.selected_dest        = -1;
+            st.phase                = Phase::SELECT_ACTOR;
+            check_victory_after_action();
+            return;
+        }
 
         if (action < MAX_TILES) {
             st.capture_progress[dst] = 0;
             resolve_combat(dst, action);
-        } else if (action >= ORD_UNLOAD0_BASE && action < ORD_UNLOAD0_BASE + 4) {
-            st.capture_progress[dst] = 0;
-            unload_cargo(u, dst, 0, action - ORD_UNLOAD0_BASE);
-        } else if (action >= ORD_UNLOAD1_BASE && action < ORD_UNLOAD1_BASE + 4) {
-            st.capture_progress[dst] = 0;
-            unload_cargo(u, dst, 1, action - ORD_UNLOAD1_BASE);
         } else if (action >= ORD_REPAIR_BASE && action < ORD_REPAIR_BASE + 4) {
             // AWBW Black Boat Repair: refills ammo & fuel for free; if visual_hp < 10 and affordable, heals 1 HP for 10% D2D cost
             st.capture_progress[dst] = 0;
@@ -927,9 +1027,11 @@ private:
             u.submerged = u.submerged ? 0 : 1;
         }
 
-        st.selected_actor = -1;
-        st.selected_dest  = -1;
-        st.phase = Phase::SELECT_ACTOR;
+        boost_unload_ready[dst] = 0;
+        unload_only_mode        = false;
+        st.selected_actor       = -1;
+        st.selected_dest        = -1;
+        st.phase                = Phase::SELECT_ACTOR;
         check_victory_after_action();
     }
 
