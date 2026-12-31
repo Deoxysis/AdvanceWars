@@ -3,3 +3,29 @@ uv run python scripts/awbw_bot_server.py --checkpoint greedy
 
 # Or load your trained checkpoint:
 uv run python scripts/awbw_bot_server.py --checkpoint runs/aw_ppo/best.pt
+
+
+
+
+Instead of downloading and re-uploading files to a Kaggle Model between Stage 3 runs, attach your 
+previous committed notebook's output directly via Add Input → Notebook Output Files (you can even attach 
+a notebook's own previous version output to itself). That mounts the entire aw_run_s3/ directory—
+keeping latest.pt and league/ intact side-by-side—so you can resume directly with:
+
+
+import sys
+!git clone https://github.com/Deoxysis/AdvanceWars.git /kaggle/working/repo
+%cd /kaggle/working/repo
+!{sys.executable} -m pip install -q pybind11
+!{sys.executable} -m pip install -q --no-build-isolation --no-deps -e .
+
+!torchrun --standalone --nproc_per_node=2 scripts/run_kaggle.py \
+    --stage stage3 \
+    --save-dir /kaggle/working/aw_run_s3 \
+    --transfer /kaggle/input/<your-stage2-model-slug>/best.pt
+
+
+!torchrun --standalone --nproc_per_node=2 scripts/run_kaggle.py \
+    --stage stage3 \
+    --save-dir /kaggle/working/aw_run_s3 \
+    --resume /kaggle/input/<your-notebook-slug>/aw_run_s3/latest.pt

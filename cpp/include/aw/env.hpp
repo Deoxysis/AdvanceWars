@@ -186,21 +186,30 @@ public:
         return res;
     }
 
-    // Potential function from Player 0's perspective (zero-sum shaping)
+    // Potential function from Player 0's perspective (zero-sum, wealth-neutral shaping).
+    // Includes liquid funds alongside D2D-valued army HP so buying expensive useless units
+    // (e.g. Missiles with no airports, Anti-Air vs Tanks) yields 0.0 fake shaping reward;
+    // only winning combat trades, capturing properties, and out-earning the opponent raise Phi.
     float compute_potential() const {
         int prop_diff = st.count_income_props(0) - st.count_income_props(1);
-        double army[2] = {0.0, 0.0};
-        double cap[2]  = {0.0, 0.0};
+        double wealth[2] = {
+            static_cast<double>(st.players[0].funds),
+            static_cast<double>(st.players[1].funds)
+        };
+        double cap[2] = {0.0, 0.0};
         for (int y = 0; y < st.height; ++y) {
             for (int x = 0; x < st.width; ++x) {
                 const int i = tile_idx(y, x);
                 const Unit& u = st.units[i];
                 if (!u.empty()) {
-                    const double base = UNIT_SPECS[static_cast<size_t>(u.type)].cost;
-                    army[u.owner] += base * visual_hp(u.hp) / 10.0;
+                    const COId uco = st.players[u.owner].co;
+                    const double base = static_cast<double>(unit_build_cost(u.type, uco, PowerState::NONE));
+                    wealth[u.owner] += base * visual_hp(u.hp) / 10.0;
                     for (int k = 0; k < u.cargo_count; ++k) {
-                        const double cb = UNIT_SPECS[static_cast<size_t>(u.cargo[k].type)].cost;
-                        army[u.owner] += cb * visual_hp(u.cargo[k].hp) / 10.0;
+                        const double cb = static_cast<double>(
+                            unit_build_cost(u.cargo[k].type, uco, PowerState::NONE)
+                        );
+                        wealth[u.owner] += cb * visual_hp(u.cargo[k].hp) / 10.0;
                     }
                     if (st.capture_progress[i] > 0) {
                         cap[u.owner] += st.capture_progress[i];
@@ -209,7 +218,7 @@ public:
             }
         }
         return cfg.w_income * static_cast<float>(prop_diff)
-             + cfg.w_army   * static_cast<float>((army[0] - army[1]) / 1000.0)
+             + cfg.w_army   * static_cast<float>((wealth[0] - wealth[1]) / 1000.0)
              + cfg.w_cap    * static_cast<float>((cap[0] - cap[1]) / 20.0);
     }
 

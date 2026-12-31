@@ -100,31 +100,34 @@ class TrainConfig:
     num_threads: int = 4
     steps_per_env: int = 256       # Per-rank env steps per update = num_envs * steps_per_env
     self_frac: float = 0.50        # Latest vs latest (both players learn)
-    pfsp_frac: float = 0.375       # Latest vs active PFSP checkpoints
-    greedy_frac: float = 0.125     # Latest vs GreedyBot sparring
+    pfsp_frac: float = 0.25        # Latest vs active PFSP checkpoints
+    greedy_frac: float = 0.25      # Latest vs GreedyBot sparring
     active_pfsp_models: int = 2    # Number of frozen PFSP nets held on GPU simultaneously
     pfsp_refresh_updates: int = 5  # Re-sample active PFSP checkpoints every N updates
 
     # PPO hyperparameters
-    total_updates: int = 500
+    total_updates: int = 800
     lr: float = 3e-4
     min_lr: float = 5e-5
-    gamma: float = 0.997
-    gae_lambda: float = 0.95
+    gamma: float = 0.997           # Legacy per-micro-step discount (only used if use_turn_gamma=False)
+    gamma_turn: float = 0.975      # Turn-level discount applied ONLY on END_TURN (1.0 within a turn)
+    use_turn_gamma: bool = True    # Prevents long-map micro-step horizon collapse
+    gae_lambda: float = 0.95       # Applied on turn boundaries when use_turn_gamma=True (1.0 within a turn)
     clip_coef: float = 0.2
     vf_coef: float = 0.5
-    ent_coef: float = 0.015
-    ent_coef_end: float = 0.005
+    ent_coef: float = 0.008
+    ent_coef_end: float = 0.002
     max_grad_norm: float = 0.5
     ppo_epochs: int = 3
     minibatch_size: int = 256      # Per-rank minibatch size (effective batch = minibatch_size * world_size)
     target_kl: float = 0.03
+    critic_warmup_updates: int = 0 # KL-anchored critic warmup updates (auto-enabled on --transfer)
     use_amp: bool = True
     ddp_find_unused_parameters: bool = True
 
-    # Zero-sum dense shaping annealing (alpha_start -> alpha_end over total_updates)
-    shaping_alpha_start: float = 1.0
-    shaping_alpha_end: float = 0.0
+    # Zero-sum wealth-neutral dense shaping annealing (alpha_start -> alpha_end over total_updates)
+    shaping_alpha_start: float = 0.50
+    shaping_alpha_end: float = 0.05
     base_w_income: float = 0.05
     base_w_army: float = 0.005
     base_w_cap: float = 0.02
@@ -132,8 +135,8 @@ class TrainConfig:
 
     # League, evaluation & Kaggle persistence
     save_dir: str = "runs/aw_ppo"
-    league_save_every: int = 15
-    eval_every: int = 20
+    league_save_every: int = 20
+    eval_every: int = 25
     eval_games: int = 12
     checkpoint_every_min: float = 25.0
     max_wall_minutes: float = 0.0
@@ -156,7 +159,8 @@ class RolloutBuffer:
         self.num_envs = num_envs
         self.obs_h = obs_h
         self.obs_w = obs_w
-        self.action_dim = obs_h * obs_w + NON_SPATIAL_DIM
+        self.obs_tiles = obs_h * obs_w
+        self.action_dim = self.obs_tiles + NON_SPATIAL_DIM
 
         self.obs = np.zeros((capacity, OBS_CHANNELS, obs_h, obs_w), dtype=np.float16)
         self.gfeat = np.zeros((capacity, GLOBAL_FEAT_DIM), dtype=np.float32)
@@ -244,7 +248,22 @@ class RolloutBuffer:
         cur_player: np.ndarray,
         gamma: float,
         gae_lambda: float,
+        use_turn_gamma: bool = True,
+        gamma_turn: float = 0.975,
     ) -> None:
+        """Compute per-(env, player) GAE.
+
+        When use_turn_gamma=True (recommended):
+          - Intra-turn micro-steps use step_gamma=1.0, step_lambda=1.0 so credit propagates
+            unattenuated across arbitrary turn lengths (10 micro-steps on 8x8 or 120 on 30x25)
+            and intermediate critic noise within the same turn telescopes out.
+          - Turn-ending actions (phase==0 and action==obs_tiles + OFF_END_TURN) apply
+            step_gamma=gamma_turn and step_lambda=gae_lambda, keeping terminal win/loss
+            credit strong across 25..45+ day games.
+        """
+        end_turn_action = self.obs_tiles + int(getattr(aw_sim, "OFF_END_TURN", 2))
+        select_actor_phase = int(getattr(aw_sim, "PHASE_SELECT_ACTOR", 0))
+
         for i in range(self.num_envs):
             for p in (0, 1):
                 stream = self.streams[i][p]
@@ -258,8 +277,18 @@ class RolloutBuffer:
                 gae = 0.0
                 for idx in reversed(stream):
                     non_term = 0.0 if self.dones[idx] else 1.0
-                    delta = self.rewards[idx] + gamma * next_val * non_term - self.values[idx]
-                    gae = delta + gamma * gae_lambda * non_term * gae
+                    if use_turn_gamma:
+                        is_turn_end = (
+                            int(self.phase[idx]) == select_actor_phase
+                            and int(self.actions[idx]) == end_turn_action
+                        )
+                        step_gamma = gamma_turn if is_turn_end else 1.0
+                        step_lambda = gae_lambda if is_turn_end else 1.0
+                    else:
+                        step_gamma = gamma
+                        step_lambda = gae_lambda
+                    delta = self.rewards[idx] + step_gamma * next_val * non_term - self.values[idx]
+                    gae = delta + step_gamma * step_lambda * non_term * gae
                     self.advantages[idx] = gae
                     self.returns[idx] = gae + self.values[idx]
                     next_val = float(self.values[idx])
@@ -437,9 +466,15 @@ class Trainer:
         )
 
         if self.is_main:
+            gamma_txt = (
+                f"turn_gamma={self.cfg.gamma_turn}"
+                if self.cfg.use_turn_gamma
+                else f"micro_gamma={self.cfg.gamma}"
+            )
             print(
                 f"[INFO] Map pool: {len(self.maps)} maps (stage<={self.cfg.map_stage}) | "
-                f"Dynamic canvas: {self.obs_h}x{self.obs_w} (action_dim={self.vec.action_dim}, gfeat={GLOBAL_FEAT_DIM})",
+                f"Dynamic canvas: {self.obs_h}x{self.obs_w} (action_dim={self.vec.action_dim}, "
+                f"gfeat={GLOBAL_FEAT_DIM}, {gamma_txt})",
                 flush=True,
             )
 
@@ -453,6 +488,7 @@ class Trainer:
         self.global_steps = 0
         self.elapsed_train_secs = 0.0
         self.best_greedy_wr = -1.0
+        self.critic_warmup_remaining = max(0, int(self.cfg.critic_warmup_updates))
 
         self._assign_env_slots()
         for i in range(self.cfg.num_envs):
@@ -724,7 +760,14 @@ class Trainer:
                 _, v_boot_t = self.model(t_obs, t_gf, t_co, t_ph)
             v_boot = v_boot_t.float().cpu().numpy()
 
-        self.buf.compute_gae(v_boot, cur_e, self.cfg.gamma, self.cfg.gae_lambda)
+        self.buf.compute_gae(
+            v_boot,
+            cur_e,
+            self.cfg.gamma,
+            self.cfg.gae_lambda,
+            use_turn_gamma=self.cfg.use_turn_gamma,
+            gamma_turn=self.cfg.gamma_turn,
+        )
         self._sync_pfsp_outcomes(local_pfsp_outcomes)
 
         dt = time.perf_counter() - t0
@@ -764,8 +807,10 @@ class Trainer:
     def ppo_update(self) -> Dict[str, float]:
         self.ddp_model.train()
         lr, ent_coef = self._current_lr_and_ent()
+        in_warmup = self.critic_warmup_remaining > 0
+        eff_lr = (0.35 * lr) if in_warmup else lr
         for pg in self.optimizer.param_groups:
-            pg["lr"] = lr
+            pg["lr"] = eff_lr
 
         n = self.buf.size
         valid_starts = [s for s in range(0, n, self.cfg.minibatch_size) if min(self.cfg.minibatch_size, n - s) >= 8]
@@ -777,7 +822,7 @@ class Trainer:
         if num_batches == 0:
             return {
                 "update_sec": 0.0,
-                "lr": lr,
+                "lr": eff_lr,
                 "shaping_alpha": self._current_shaping_alpha(),
                 "pg_loss": 0.0,
                 "v_loss": 0.0,
@@ -859,7 +904,13 @@ class Trainer:
                 v_loss = 0.5 * torch.max((new_val - b_ret) ** 2, (v_clipped - b_ret) ** 2).mean()
 
                 ent_loss = entropy.mean()
-                loss = pg_loss + self.cfg.vf_coef * v_loss - ent_coef * ent_loss
+                if in_warmup:
+                    # KL-anchored critic warmup after --transfer: adapts critic & FiLM to new
+                    # maps/COs while anchoring policy logits to transferred weights.
+                    kl_anchor = 0.5 * (new_lp - b_old_lp).pow(2).mean()
+                    loss = self.cfg.vf_coef * v_loss + 2.0 * kl_anchor
+                else:
+                    loss = pg_loss + self.cfg.vf_coef * v_loss - ent_coef * ent_loss
 
                 self.scaler.scale(loss).backward()
                 self.scaler.unscale_(self.optimizer)
@@ -871,17 +922,20 @@ class Trainer:
                     dist.all_reduce(approx_kl_t, op=dist.ReduceOp.AVG)
                 approx_kl = approx_kl_t.item()
 
-                pg_losses.append(pg_loss.item())
+                pg_losses.append(0.0 if in_warmup else pg_loss.item())
                 v_losses.append(v_loss.item())
                 entropies.append(ent_loss.item())
                 kls.append(approx_kl)
                 clipfracs.append(clipfrac_t.item())
 
-                if self.cfg.target_kl > 0 and approx_kl > 1.5 * self.cfg.target_kl:
+                if not in_warmup and self.cfg.target_kl > 0 and approx_kl > 1.5 * self.cfg.target_kl:
                     early_stop = True
                     break
             if early_stop:
                 break
+
+        if in_warmup:
+            self.critic_warmup_remaining = max(0, self.critic_warmup_remaining - 1)
 
         dt = time.perf_counter() - t0
         metrics = torch.tensor(
@@ -901,7 +955,7 @@ class Trainer:
 
         return {
             "update_sec": float(metrics[5].item()),
-            "lr": lr,
+            "lr": eff_lr,
             "shaping_alpha": self._current_shaping_alpha(),
             "pg_loss": float(metrics[0].item()),
             "v_loss": float(metrics[1].item()),
@@ -929,6 +983,7 @@ class Trainer:
             "global_steps": self.global_steps,
             "elapsed_train_secs": self.elapsed_train_secs,
             "best_greedy_wr": self.best_greedy_wr,
+            "critic_warmup_remaining": self.critic_warmup_remaining,
             "league_meta": self.league.state_dict(),
         }
         torch.save(payload, tmp)
@@ -963,6 +1018,7 @@ class Trainer:
             self.global_steps = int(ckpt["global_steps"])
             self.elapsed_train_secs = float(ckpt.get("elapsed_train_secs", 0.0))
             self.best_greedy_wr = float(ckpt.get("best_greedy_wr", -1.0))
+            self.critic_warmup_remaining = int(ckpt.get("critic_warmup_remaining", 0))
 
         if "league_meta" in ckpt and not weights_only_transfer:
             self.league.load_state_dict(ckpt["league_meta"])
@@ -973,8 +1029,14 @@ class Trainer:
     def transfer_from(self, ckpt_path: str | Path) -> None:
         ckpt = torch.load(Path(ckpt_path), map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model_state"])
+        # Automatically warm up critic on stage transfer so new maps/COs don't shred pretrained policy
+        self.critic_warmup_remaining = max(int(self.cfg.critic_warmup_updates), 15)
         if self.is_main:
             self.league.add_checkpoint(self.model, 0)
+            print(
+                f"[INFO] Enabled {self.critic_warmup_remaining}-update KL-anchored critic warmup for transfer.",
+                flush=True,
+            )
         self._barrier()
         self._broadcast_league_meta()
         self._refresh_active_pfsp()
