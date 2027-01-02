@@ -451,7 +451,12 @@ class Trainer:
         self.co_sampler = COSampler(mode=self.cfg.co_mode)
         self.greedy = GreedyBot(seed=rank_seed + 999)
 
-        self.maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=self.cfg.include_rot180)
+        all_maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=self.cfg.include_rot180)
+        if self.cfg.map_stage >= 3:
+            big_maps = [m for m in all_maps if (m.height >= 12 or m.width >= 12)]
+            self.maps = big_maps if big_maps else all_maps
+        else:
+            self.maps = all_maps
         self.cpp_maps = [m.to_cpp() for m in self.maps]
         self.map_cap_props = [m.count_cap_limit_props() for m in self.maps]
         self.obs_h, self.obs_w = _compute_canvas_shape(self.maps)
@@ -1076,6 +1081,13 @@ class Trainer:
             if self.update_idx % self.cfg.eval_every == 0 or self.update_idx == self.cfg.total_updates:
                 if self.is_main:
                     eval_maps = get_curriculum_maps(max_stage=self.cfg.map_stage, include_rot180=False)
+                    if self.cfg.map_stage >= 3:
+                        big_eval = [m for m in eval_maps if (m.height >= 12 or m.width >= 12)]
+                        if big_eval:
+                            eval_maps = big_eval
+                        # Rotate/shuffle eval maps per update so every AWBW map gets tested & replayed
+                        ev_rng = np.random.default_rng(self.cfg.seed + self.update_idx * 97)
+                        eval_maps = [eval_maps[i] for i in ev_rng.permutation(len(eval_maps))]
                     rpath = self.replay_dir / f"eval_upd_{self.update_idx:06d}.html"
                     e_stats = evaluate_vs_greedy(
                         self.model,
