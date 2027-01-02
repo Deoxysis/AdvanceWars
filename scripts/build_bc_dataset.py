@@ -14,26 +14,26 @@ Storage Efficiency (15x smaller in RAM, ~150x smaller on disk):
     fit in ~200-350 MB for fast upload to Kaggle Datasets.
 
 Usage:
+    # Quick sanity check on first 20 replays
+    uv run python scripts/build_bc_dataset.py --max-games 20 --out-dir data/bc_dataset_test
+
     # Build BC dataset from downloaded replays (both players, winner weighted 1.25x)
     uv run python scripts/build_bc_dataset.py \
         --replays-dir data/bc_replays \
         --out-dir data/bc_dataset
-
-    # Quick sanity check on first 20 replays
-    uv run python scripts/build_bc_dataset.py --max-games 20 --out-dir data/bc_dataset_test
 """
 from __future__ import annotations
 
 import argparse
 import gzip
 import json
-import math
 import re
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -152,19 +152,16 @@ def pack_obs(obs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     terr[~valid] = 255
     grid[0] = terr
 
-    # Property owner: 0=not property, 1=neutral (ch19), 2=me (ch20), 3=opp (ch21)
     po = np.zeros((H, W), dtype=np.uint8)
     po[obs[19] > 0.5] = 1
     po[obs[20] > 0.5] = 2
     po[obs[21] > 0.5] = 3
     grid[1] = po
 
-    # Capture progress (0..20 in bits 0..6) + live silo (bit 7)
     cap_prog = np.clip(np.rint(obs[22] * 20.0), 0, 20).astype(np.uint8)
     silo_bit = (obs[23] > 0.5).astype(np.uint8) << 7
     grid[2] = cap_prog | silo_bit
 
-    # Unit type + owner: 0=empty, 1..22=me unit 0..21, 33..54=opp unit 0..21
     u_me = obs[46] > 0.5
     u_opp = obs[47] > 0.5
     u_type = np.argmax(obs[24:46], axis=0).astype(np.uint8)
@@ -173,18 +170,15 @@ def pack_obs(obs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     u_code[u_opp] = u_type[u_opp] + 33
     grid[3] = u_code
 
-    # Unit stats: HP (0..100), ammo (0..255), fuel (0..255)
     grid[4] = np.clip(np.rint(obs[48] * 100.0), 0, 100).astype(np.uint8)
     grid[5] = np.clip(np.rint(obs[49] * 255.0), 0, 255).astype(np.uint8)
     grid[6] = np.clip(np.rint(obs[50] * 255.0), 0, 255).astype(np.uint8)
 
-    # Flags: bit0=ready, bit1=submerged, bits2..3=cargo_count (0..2)
     ready = (obs[51] > 0.5).astype(np.uint8)
     sub = (obs[52] > 0.5).astype(np.uint8) << 1
     cargo = np.clip(np.rint(obs[53] * 2.0), 0, 2).astype(np.uint8) << 2
     grid[7] = ready | sub | cargo
 
-    # Selected actor / dest tile indices
     sel_a_idx = np.flatnonzero(obs[54].ravel() > 0.5)
     sel_d_idx = np.flatnonzero(obs[55].ravel() > 0.5)
     sel = np.array(
@@ -195,7 +189,6 @@ def pack_obs(obs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         dtype=np.int16,
     )
 
-    # Global spatial scalars (read from first valid tile, typically (0, 0))
     vy, vx = np.nonzero(valid)
     y0, x0 = (int(vy[0]), int(vx[0])) if vy.size > 0 else (0, 0)
     weather_id = float(np.argmax(obs[56:59, y0, x0]))
@@ -213,11 +206,7 @@ _TURN_HDR_RX = re.compile(rb"^p:(\d+);d:(\d+);a:")
 
 
 def parse_replay_turns(raw_bytes: bytes) -> List[Tuple[int, int, List[dict]]]:
-    """Parses all turn lines in an unpacked AWBW replay into [(player_id, day, [action_dicts])].
-
-    Uses exact PHP byte-length string slicing (`s:<N>:"<N bytes>";`) so quotes,
-    nested JSON, or UTF-8 characters inside chat/resign messages never break parsing.
-    """
+    """Parses all turn lines in an unpacked AWBW replay into [(player_id, day, [action_dicts])]."""
     turns: List[Tuple[int, int, List[dict]]] = []
     for line in raw_bytes.splitlines():
         line = line.strip()
@@ -230,7 +219,6 @@ def parse_replay_turns(raw_bytes: bytes) -> List[Tuple[int, int, List[dict]]]:
         day = int(m.group(2))
         actions: List[dict] = []
 
-        # Locate the action array `i:2;a:<cnt>:{...}` inside the PHP-serialized turn record
         pos = line.find(b"i:2;a:", m.end())
         if pos < 0:
             pos = m.end()
@@ -243,7 +231,6 @@ def parse_replay_turns(raw_bytes: bytes) -> List[Tuple[int, int, List[dict]]]:
         while i < n:
             if line[i : i + 1] == b"}":
                 break
-            # Skip integer/string array key (`i:<idx>;` or `s:<k>:"...";`)
             if line[i : i + 2] == b"i:":
                 semi = line.find(b";", i)
                 if semi < 0:
@@ -254,16 +241,14 @@ def parse_replay_turns(raw_bytes: bytes) -> List[Tuple[int, int, List[dict]]]:
                 if colon2 < 0:
                     break
                 klen = int(line[i + 2 : colon2])
-                i = colon2 + 2 + klen + 2  # :"<klen>";
+                i = colon2 + 2 + klen + 2
             else:
-                # Advance to next `s:` token if unexpected delimiter
                 nxt = line.find(b"s:", i)
                 if nxt < 0:
                     break
                 i = nxt
 
             if i >= n or line[i : i + 2] != b"s:":
-                # Could be non-string value (e.g. N; or i:0;); skip to semicolon
                 semi = line.find(b";", i)
                 if semi < 0:
                     break
@@ -279,7 +264,7 @@ def parse_replay_turns(raw_bytes: bytes) -> List[Tuple[int, int, List[dict]]]:
             if end > n:
                 break
             payload = line[start:end]
-            i = end + 2  # skip `";`
+            i = end + 2
 
             if payload.startswith(b"{"):
                 try:
@@ -295,7 +280,7 @@ def parse_replay_turns(raw_bytes: bytes) -> List[Tuple[int, int, List[dict]]]:
 
 
 # ---------------------------------------------------------------------------
-# AWBW Action JSON Field Helpers
+# AWBW Action JSON Field Helpers (Handles BOTH Moving & Stationary `"Move": []`)
 # ---------------------------------------------------------------------------
 def _pick_viewer(d: Any) -> Any:
     """Unwraps AWBW viewer-scoped dicts `{'global': val, '<pid>': val}`."""
@@ -309,8 +294,29 @@ def _pick_viewer(d: Any) -> Any:
     return None
 
 
+def _safe_int(val: Any) -> Optional[int]:
+    """Safely converts raw or viewer-scoped AWBW JSON values to int (never throws on dict/None)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, dict):
+        # Try explicit ID keys first, then unwrap viewer-scoped dict {'global': ..., '<pid>': ...}
+        for k in ("units_id", "unitId", "playerId", "playerID", "id"):
+            if k in val and val[k] is not None:
+                res = _safe_int(val[k])
+                if res is not None:
+                    return res
+        unwrapped = _pick_viewer(val)
+        if unwrapped is not val:
+            return _safe_int(unwrapped)
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _extract_move_endpoints(
-    move_obj: Optional[dict], unit_pos: Dict[int, Tuple[int, int]]
+    move_obj: Any, unit_pos: Dict[int, Tuple[int, int]]
 ) -> Tuple[Optional[int], Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
     """Returns (unit_id, (src_y, src_x), (dst_y, dst_x)) from an AWBW Move dict."""
     if not isinstance(move_obj, dict):
@@ -319,20 +325,24 @@ def _extract_move_endpoints(
     uid: Optional[int] = None
     dst: Optional[Tuple[int, int]] = None
     if isinstance(u, dict):
-        if u.get("units_id") is not None:
-            uid = int(u["units_id"])
-        if u.get("units_x") is not None and u.get("units_y") is not None:
-            dst = (int(u["units_y"]), int(u["units_x"]))
+        uid = _safe_int(u.get("units_id"))
+        ux, uy = _safe_int(u.get("units_x")), _safe_int(u.get("units_y"))
+        if ux is not None and uy is not None:
+            dst = (uy, ux)
 
     paths = _pick_viewer(move_obj.get("paths"))
     src: Optional[Tuple[int, int]] = None
     if isinstance(paths, list) and paths:
         p0 = paths[0]
         p1 = paths[-1]
-        if isinstance(p0, dict) and "x" in p0 and "y" in p0:
-            src = (int(p0["y"]), int(p0["x"]))
-        if dst is None and isinstance(p1, dict) and "x" in p1 and "y" in p1:
-            dst = (int(p1["y"]), int(p1["x"]))
+        if isinstance(p0, dict):
+            px0, py0 = _safe_int(p0.get("x")), _safe_int(p0.get("y"))
+            if px0 is not None and py0 is not None:
+                src = (py0, px0)
+        if dst is None and isinstance(p1, dict):
+            px1, py1 = _safe_int(p1.get("x")), _safe_int(p1.get("y"))
+            if px1 is not None and py1 is not None:
+                dst = (py1, px1)
 
     if src is None and uid is not None and uid in unit_pos:
         src = unit_pos[uid]
@@ -343,23 +353,96 @@ def _extract_move_endpoints(
     return uid, src, dst
 
 
+def _extract_fire_units(fire_obj: Any) -> Tuple[Optional[dict], Optional[dict]]:
+    """Extracts (attacker_dict, defender_dict) from AWBW Fire.combatInfoVision."""
+    if not isinstance(fire_obj, dict):
+        return None, None
+    civ = _pick_viewer(fire_obj.get("combatInfoVision"))
+    if isinstance(civ, dict):
+        ci = civ.get("combatInfo")
+        if isinstance(ci, dict):
+            atk = ci.get("attacker") if isinstance(ci.get("attacker"), dict) else None
+            dfd = ci.get("defender") if isinstance(ci.get("defender"), dict) else None
+            return atk, dfd
+    return None, None
+
+
+def _extract_action_endpoints(
+    fkind: str,
+    payload: dict,
+    unit_pos: Dict[int, Tuple[int, int]],
+) -> Tuple[Optional[int], Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """Extracts (unit_id, src, dst) for compound actions, supporting stationary `"Move": []`."""
+    uid, src, dst = _extract_move_endpoints(payload.get("Move"), unit_pos)
+    if src is not None and dst is not None:
+        return uid, src, dst
+
+    sub = payload.get(fkind)
+    if fkind == "Capt" and isinstance(sub, dict):
+        bi = sub.get("buildingInfo")
+        if isinstance(bi, dict):
+            bx, by = _safe_int(bi.get("buildings_x")), _safe_int(bi.get("buildings_y"))
+            if bx is not None and by is not None:
+                return uid, (by, bx), (by, bx)
+        vis = _pick_viewer(sub.get("vision"))
+        if isinstance(vis, dict) and isinstance(vis.get("onCapture"), dict):
+            oc = vis["onCapture"]
+            ox, oy = _safe_int(oc.get("x")), _safe_int(oc.get("y"))
+            if ox is not None and oy is not None:
+                return uid, (oy, ox), (oy, ox)
+
+    elif fkind == "Fire" and isinstance(sub, dict):
+        atk, _ = _extract_fire_units(sub)
+        if isinstance(atk, dict):
+            uid = _safe_int(atk.get("units_id")) or uid
+            ax, ay = _safe_int(atk.get("units_x")), _safe_int(atk.get("units_y"))
+            if ax is not None and ay is not None:
+                return uid, (ay, ax), (ay, ax)
+            if uid is not None and uid in unit_pos:
+                pos = unit_pos[uid]
+                return uid, pos, pos
+
+    else:
+        # Stationary Supply / Repair / Hide / Unhide / Launch
+        for container in (sub, payload):
+            if not isinstance(container, dict):
+                continue
+            u = _pick_viewer(container.get("unit"))
+            if isinstance(u, dict):
+                uid = _safe_int(u.get("units_id")) or uid
+                ux, uy = _safe_int(u.get("units_x")), _safe_int(u.get("units_y"))
+                if ux is not None and uy is not None:
+                    return uid, (uy, ux), (uy, ux)
+                if uid is not None and uid in unit_pos:
+                    pos = unit_pos[uid]
+                    return uid, pos, pos
+            sx, sy = _safe_int(container.get("siloX")), _safe_int(container.get("siloY"))
+            if sx is not None and sy is not None:
+                return uid, (sy, sx), (sy, sx)
+            uid_cand = _safe_int(container.get("unitId", container.get("units_id")))
+            if uid_cand is not None and uid_cand in unit_pos:
+                pos = unit_pos[uid_cand]
+                return uid_cand, pos, pos
+
+    return uid, src, dst
+
+
 def _find_unit_coords_in_obj(
     obj: Any, exclude_uid: Optional[int], unit_pos: Dict[int, Tuple[int, int]]
 ) -> Optional[Tuple[int, int]]:
     """Recursively extracts a target unit's (y, x) from Fire/Repair sub-dicts."""
     if isinstance(obj, dict):
-        # Prioritize explicit defender/repaired/target keys
         for key in ("defender", "def", "target", "repaired", "unit"):
             if key in obj:
                 res = _find_unit_coords_in_obj(obj[key], exclude_uid, unit_pos)
                 if res is not None:
                     return res
 
-        uid_raw = obj.get("units_id")
-        uid_val = int(uid_raw) if uid_raw is not None and str(uid_raw).lstrip("-").isdigit() else None
+        uid_val = _safe_int(obj.get("units_id"))
         if uid_val is None or uid_val != exclude_uid:
-            if obj.get("units_x") is not None and obj.get("units_y") is not None:
-                return (int(obj["units_y"]), int(obj["units_x"]))
+            ox, oy = _safe_int(obj.get("units_x")), _safe_int(obj.get("units_y"))
+            if ox is not None and oy is not None:
+                return (oy, ox)
             if uid_val is not None and uid_val in unit_pos:
                 return unit_pos[uid_val]
 
@@ -387,13 +470,12 @@ def _fuse_turn_actions(actions: List[dict]) -> List[Tuple[str, Any]]:
         kind = str(act.get("action") or "")
         if kind == "Move":
             u = _pick_viewer(act.get("unit"))
-            uid = int(u["units_id"]) if isinstance(u, dict) and u.get("units_id") is not None else None
-            # Check if immediately followed by Unload(s) from the same transport
+            uid = _safe_int(u.get("units_id")) if isinstance(u, dict) else None
             unloads: List[dict] = []
             j = i + 1
             while j < n and str(actions[j].get("action") or "") == "Unload":
-                tid = actions[j].get("transportID")
-                if uid is not None and tid is not None and int(tid) == uid:
+                tid = _safe_int(actions[j].get("transportID"))
+                if uid is not None and tid is not None and tid == uid:
                     unloads.append(actions[j])
                     j += 1
                 else:
@@ -402,15 +484,13 @@ def _fuse_turn_actions(actions: List[dict]) -> List[Tuple[str, Any]]:
                 fused.append(("MoveUnload", (act, unloads)))
                 i = j
                 continue
-            # Check if followed by standalone Hide / Unhide / Launch on same turn
             if j < n and str(actions[j].get("action") or "") in ("Hide", "Unhide", "Launch"):
                 nxt = actions[j]
-                if "Move" not in nxt:
+                if not isinstance(nxt.get("Move"), dict):
                     fused.append((str(nxt["action"]), {"Move": act, **nxt}))
                     i = j + 1
                     continue
         elif kind == "Unload":
-            # Group consecutive standalone Unloads for the same transport (stay-in-place or boost-unload)
             tid0 = act.get("transportID")
             unloads = [act]
             j = i + 1
@@ -465,16 +545,16 @@ def map_entry_to_spec(entry: dict) -> MapSpec:
     if ckey in _SPEC_CACHE:
         return _SPEC_CACHE[ckey]
 
-    import tempfile
-
     with tempfile.TemporaryDirectory() as td:
-        p = Path(td) / "single_map.json"
+        td_path = Path(td)
+        p = td_path / "single_map.json"
         p.write_text(json.dumps({"maps": [entry]}), encoding="utf-8")
-        specs = load_maps_from_dir(td, stage=3)
+        specs = load_maps_from_dir(td_path)
         if not specs:
             raise RuntimeError(f"load_maps_from_dir failed to decode maps_id={mid}")
-        _SPEC_CACHE[ckey] = specs[0]
-        return specs[0]
+        spec = next(iter(specs.values())) if isinstance(specs, dict) else specs[0]
+        _SPEC_CACHE[ckey] = spec
+        return spec
 
 
 # ---------------------------------------------------------------------------
@@ -488,21 +568,22 @@ def extract_game_transitions(
     winner_weight: float = 1.25,
     max_desyncs_per_game: int = 3,
     min_clean_days: int = 6,
-) -> Tuple[List[dict], Tuple[int, int], str]:
-    """Replays one AWBW game through `aw_sim.AdvanceWarsEnv` and returns clean transitions."""
+) -> Tuple[List[dict], Tuple[int, int], str, str]:
+    """Replays one AWBW game through `aw_sim.AdvanceWarsEnv` and returns clean transitions.
+
+    Returns (records, (bh, bw), status_str, stop_reason_str).
+    """
     raw = gzip.open(replay_path, "rb").read()
     turns = parse_replay_turns(raw)
     if len(turns) < 4:
-        return [], (0, 0), "too_few_turns"
+        return [], (0, 0), "too_few_turns", "too_few_turns"
 
-    # Identify P0 and P1 AWBW player IDs from Turn 1 & Turn 2
     p0_pid = turns[0][0]
     p1_pid = next((pid for pid, _, _ in turns[1:] if pid != p0_pid), None)
     if p1_pid is None:
-        return [], (0, 0), "single_player_replay"
+        return [], (0, 0), "single_player_replay", "single_player_replay"
     pid_to_side = {p0_pid: 0, p1_pid: 1}
 
-    # Check country code alignment against map's canonical country_order
     country_order = [str(c).lower() for c in (map_entry.get("country_order") or [])]
     pid_country: Dict[int, str] = {}
     pid_co_from_power: Dict[int, int] = {}
@@ -512,7 +593,8 @@ def extract_game_transitions(
             if ak == "Power" and a.get("coName"):
                 cid = CO_NAME_TO_ID.get(_norm_key(a["coName"]))
                 if cid is not None:
-                    pid_co_from_power[int(a.get("playerID", pid))] = cid
+                    p_id = _safe_int(a.get("playerID"))
+                    pid_co_from_power[p_id if p_id is not None else pid] = cid
             if pid not in pid_country:
                 u = None
                 if ak == "Build":
@@ -524,26 +606,22 @@ def extract_game_transitions(
                 if isinstance(u, dict) and u.get("countries_code"):
                     pid_country[pid] = str(u["countries_code"]).lower()
 
-    # If AWBW game used reversed country turn order vs map_entry, flip map's country_order to match!
     effective_map_entry = map_entry
     if len(country_order) == 2 and p0_pid in pid_country:
         if pid_country[p0_pid] == country_order[1]:
             effective_map_entry = dict(map_entry)
             effective_map_entry["country_order"] = [country_order[1], country_order[0]]
 
-    # Resolve COs for side 0 and side 1
     m_cos = [_norm_key(c) for c in (manifest_row.get("cos") or [])]
     if len(m_cos) != 2 or any(c not in CO_NAME_TO_ID for c in m_cos):
-        return [], (0, 0), "bad_cos"
+        return [], (0, 0), "bad_cos", "bad_cos"
     co_ids_pair = [CO_NAME_TO_ID[m_cos[0]], CO_NAME_TO_ID[m_cos[1]]]
-    # Verify CO alignment if any Power action revealed a player's CO name
     for pid, cid in pid_co_from_power.items():
         side = pid_to_side.get(pid)
         if side is not None and co_ids_pair[side] != cid and co_ids_pair[1 - side] == cid:
             co_ids_pair = [co_ids_pair[1], co_ids_pair[0]]
             break
 
-    # Resolve winner side from manifest
     m_players = [str(p).strip().lower() for p in (manifest_row.get("players") or [])]
     m_winners = {str(w).strip().lower() for w in (manifest_row.get("winners") or [])}
     winner_side = -1
@@ -552,19 +630,19 @@ def extract_game_transitions(
             winner_side = 0
         elif m_players[1] in m_winners:
             winner_side = 1
-    # Check Resign action inside replay as authoritative tiebreaker for winner_side
     for pid, _, acts in reversed(turns):
         for a in acts:
             if a.get("action") == "Resign":
                 r_obj = a.get("Resign") if isinstance(a.get("Resign"), dict) else a
-                r_pid = r_obj.get("playerId", pid)
-                if r_pid is not None and int(r_pid) in pid_to_side:
-                    winner_side = 1 - pid_to_side[int(r_pid)]
+                r_pid = _safe_int(r_obj.get("playerId"))
+                if r_pid is None:
+                    r_pid = pid
+                if r_pid in pid_to_side:
+                    winner_side = 1 - pid_to_side[r_pid]
                 break
         if winner_side != -1:
             break
 
-    # Build C++ MapData & EnvConfig
     spec = map_entry_to_spec(effective_map_entry)
     bh, bw = choose_bucket(spec.height, spec.width)
     ot = bh * bw
@@ -572,16 +650,15 @@ def extract_game_transitions(
     env = aw_sim.AdvanceWarsEnv()
     env.set_obs_shape(bh, bw)
     cfg = aw_sim.EnvConfig()
-    cfg.days_limit = 0  # Replays track real game end; no artificial day cutoffs
+    cfg.days_limit = 0
     cfg.capture_limit = int(manifest_row.get("capture_win") or 0)
     cfg.powers_enabled = bool(manifest_row.get("powers", True))
     cfg.base_weather = WEATHER_NAME_TO_ID.get(_norm_key(manifest_row.get("weather")), 0)
     cfg.income_base = 1000
-    cfg.starting_funds = -1  # Use map.initial_funds (0 for AWBW)
+    cfg.starting_funds = -1
 
     env.reset(spec.to_cpp(), co_ids_pair[0], co_ids_pair[1], cfg, fit_obs=False)
 
-    # Track AWBW units_id -> (y, x) & transport cargo order for Unload/Fire lookups
     unit_pos: Dict[int, Tuple[int, int]] = {}
     transport_cargo: Dict[int, List[int]] = defaultdict(list)
 
@@ -589,13 +666,12 @@ def extract_game_transitions(
     desyncs = 0
     total_turns = len(turns)
     last_clean_day = 0
+    stop_reason = "completed"
 
     def record_and_step(target_action: int, turn_idx: int, side: int) -> bool:
         obs, gfeat, co_ids, phase, mask = env.observe()
         if target_action < 0 or target_action >= mask.shape[0] or mask[target_action] == 0:
             return False
-        # Skip trivial forced single-option steps only? Keep them? Actually keeping all
-        # non-forced steps (legal_count >= 2) focuses 100% of gradient capacity on real decisions!
         if int(mask.sum()) >= 2:
             grid, sel, scalars = pack_obs(obs)
             outcome = 0.0 if winner_side == -1 else (1.0 if side == winner_side else -1.0)
@@ -624,7 +700,8 @@ def extract_game_transitions(
         _, _, _, _, mask = env.observe()
         if mask[power_act] == 1:
             return True
-        # Probe minimum meter in 9,000G (1-star) coarse steps, then 1,000G fine steps
+        if not hasattr(env, "set_power_meter"):
+            return False
         lo, hi = 0, 180000
         env.set_power_meter(side, hi)
         if env.observe()[4][power_act] == 0:
@@ -641,9 +718,11 @@ def extract_game_transitions(
 
     for turn_idx, (pid, day, raw_actions) in enumerate(turns):
         if env.game_over:
+            stop_reason = "env_game_over"
             break
         side = pid_to_side.get(pid)
         if side is None or env.current_player != side:
+            stop_reason = "turn_side_mismatch"
             break
 
         fused = _fuse_turn_actions(raw_actions)
@@ -651,21 +730,25 @@ def extract_game_transitions(
 
         for fkind, payload in fused:
             if env.game_over:
+                stop_reason = "env_game_over"
                 break
             if env.phase != 0:
+                stop_reason = f"phase_mismatch:{env.phase}"
                 turn_ok = False
                 break
 
             if fkind == "Resign":
+                stop_reason = "resign"
                 break
 
             elif fkind == "Delete":
-                # Delete isn't in aw_sim's RL action space; stop cleanly here so board doesn't drift
+                stop_reason = "delete_unit"
                 turn_ok = False
                 break
 
             elif fkind == "End":
                 if not record_and_step(ot + OFF_END_TURN, turn_idx, side):
+                    stop_reason = "fail_end"
                     turn_ok = False
                     break
                 last_clean_day = day
@@ -676,6 +759,7 @@ def extract_game_transitions(
                 pact = ot + (OFF_SCOP if is_super else OFF_COP)
                 if not ensure_power_meter(side, pact) or not record_and_step(pact, turn_idx, side):
                     desyncs += 1
+                    stop_reason = "desync_Power"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -684,23 +768,29 @@ def extract_game_transitions(
                 nu = _pick_viewer(payload.get("newUnit"))
                 if not isinstance(nu, dict):
                     continue
-                bx, by = int(nu["units_x"]), int(nu["units_y"])
+                bx, by = _safe_int(nu.get("units_x")), _safe_int(nu.get("units_y"))
+                if bx is None or by is None:
+                    continue
                 ut = UNIT_NAME_TO_ID.get(_norm_key(nu.get("units_name")))
                 if ut is None:
+                    stop_reason = f"unknown_build:{nu.get('units_name')}"
                     turn_ok = False
                     break
                 tile = by * bw + bx
-                if not record_and_step(tile, turn_idx, side):
+                snap = env.clone()
+                rec_before = len(records)
+                if not record_and_step(tile, turn_idx, side) or not record_and_step(ut, turn_idx, side):
+                    env = snap
+                    del records[rec_before:]
                     desyncs += 1
+                    stop_reason = "desync_Build"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
                     continue
-                if not record_and_step(ut, turn_idx, side):
-                    turn_ok = False
-                    break
-                if nu.get("units_id") is not None:
-                    unit_pos[int(nu["units_id"])] = (by, bx)
+                nuid = _safe_int(nu.get("units_id"))
+                if nuid is not None:
+                    unit_pos[nuid] = (by, bx)
 
             elif fkind == "Move":
                 uid, src, dst = _extract_move_endpoints(payload, unit_pos)
@@ -708,9 +798,12 @@ def extract_game_transitions(
                     continue
                 s_tile, d_tile = src[0] * bw + src[1], dst[0] * bw + dst[1]
                 snap = env.clone()
+                rec_before = len(records)
                 if not record_and_step(s_tile, turn_idx, side) or not record_and_step(d_tile, turn_idx, side):
                     env = snap
+                    del records[rec_before:]
                     desyncs += 1
+                    stop_reason = "desync_Move"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -718,14 +811,24 @@ def extract_game_transitions(
                 if not env.game_over and env.phase == 3:
                     if not record_and_step(ot + OFF_WAIT, turn_idx, side):
                         env = snap
+                        del records[rec_before:]
                         desyncs += 1
+                        stop_reason = "desync_MoveWait"
+                        if desyncs >= max_desyncs_per_game:
+                            turn_ok = False
+                            break
                         continue
                 if uid is not None:
                     unit_pos[uid] = dst
 
             elif fkind in ("Capt", "Supply", "Hide", "Unhide", "Fire", "Repair", "Launch"):
-                uid, src, dst = _extract_move_endpoints(payload.get("Move"), unit_pos)
+                uid, src, dst = _extract_action_endpoints(fkind, payload, unit_pos)
                 if src is None or dst is None:
+                    desyncs += 1
+                    stop_reason = f"missing_coords_{fkind}"
+                    if desyncs >= max_desyncs_per_game:
+                        turn_ok = False
+                        break
                     continue
                 s_tile, d_tile = src[0] * bw + src[1], dst[0] * bw + dst[1]
                 snap = env.clone()
@@ -735,6 +838,7 @@ def extract_game_transitions(
                     env = snap
                     del records[rec_before:]
                     desyncs += 1
+                    stop_reason = f"desync_{fkind}_move"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -744,6 +848,7 @@ def extract_game_transitions(
                     env = snap
                     del records[rec_before:]
                     desyncs += 1
+                    stop_reason = f"desync_{fkind}_phase"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -757,7 +862,17 @@ def extract_game_transitions(
                 elif fkind in ("Hide", "Unhide"):
                     order_act = ot + OFF_DIVE_TOGGLE
                 elif fkind == "Fire":
-                    tgt = _find_unit_coords_in_obj(payload.get("Fire"), uid, unit_pos)
+                    _, dfd = _extract_fire_units(payload.get("Fire"))
+                    tgt = None
+                    if isinstance(dfd, dict):
+                        dx, dy = _safe_int(dfd.get("units_x")), _safe_int(dfd.get("units_y"))
+                        duid = _safe_int(dfd.get("units_id"))
+                        if dx is not None and dy is not None:
+                            tgt = (dy, dx)
+                        elif duid is not None and duid in unit_pos:
+                            tgt = unit_pos[duid]
+                    if tgt is None:
+                        tgt = _find_unit_coords_in_obj(payload.get("Fire"), uid, unit_pos)
                     if tgt is not None:
                         order_act = tgt[0] * bw + tgt[1]
                 elif fkind == "Repair":
@@ -767,7 +882,6 @@ def extract_game_transitions(
                         if d_idx is not None:
                             order_act = ot + OFF_REPAIR_BASE + d_idx
                     else:
-                        # Fallback if unique legal repair direction exists
                         mk = env.observe()[4]
                         legal_rep = [ot + OFF_REPAIR_BASE + d for d in range(4) if mk[ot + OFF_REPAIR_BASE + d] == 1]
                         if len(legal_rep) == 1:
@@ -779,6 +893,7 @@ def extract_game_transitions(
                     env = snap
                     del records[rec_before:]
                     desyncs += 1
+                    stop_reason = f"desync_{fkind}_order"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -786,12 +901,16 @@ def extract_game_transitions(
 
                 if fkind == "Launch" and not env.game_over and env.phase == 4:
                     lsub = payload.get("Launch") if isinstance(payload.get("Launch"), dict) else payload
-                    tx = lsub.get("targetX", lsub.get("x"))
-                    ty = lsub.get("targetY", lsub.get("y"))
-                    if tx is None or ty is None or not record_and_step(int(ty) * bw + int(tx), turn_idx, side):
+                    tx = _safe_int(lsub.get("targetX", lsub.get("x")))
+                    ty = _safe_int(lsub.get("targetY", lsub.get("y")))
+                    if tx is None or ty is None or not record_and_step(ty * bw + tx, turn_idx, side):
                         env = snap
                         del records[rec_before:]
                         desyncs += 1
+                        stop_reason = "desync_Launch_target"
+                        if desyncs >= max_desyncs_per_game:
+                            turn_ok = False
+                            break
                         continue
 
                 if uid is not None:
@@ -808,15 +927,16 @@ def extract_game_transitions(
                     env = snap
                     del records[rec_before:]
                     desyncs += 1
+                    stop_reason = f"desync_{fkind}"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
                     continue
                 if fkind == "Load":
                     lsub = payload.get("Load") if isinstance(payload.get("Load"), dict) else {}
-                    t_id = lsub.get("transport")
+                    t_id = _safe_int(lsub.get("transport"))
                     if uid is not None and t_id is not None:
-                        transport_cargo[int(t_id)].append(uid)
+                        transport_cargo[t_id].append(uid)
                         unit_pos.pop(uid, None)
                 elif uid is not None:
                     unit_pos.pop(uid, None)
@@ -834,14 +954,15 @@ def extract_game_transitions(
                     )
                 else:
                     unloads = payload
-                    tid_raw = unloads[0].get("transportID")
-                    tid = int(tid_raw) if tid_raw is not None else None
+                    tid = _safe_int(unloads[0].get("transportID"))
                     dst = unit_pos.get(tid) if tid is not None else None
                     if dst is None:
-                        # Infer transport tile adjacent to first drop tile
                         u0 = _pick_viewer(unloads[0].get("unit"))
-                        if isinstance(u0, dict) and u0.get("units_x") is not None:
-                            ux, uy = int(u0["units_x"]), int(u0["units_y"])
+                        if isinstance(u0, dict):
+                            ux, uy = _safe_int(u0.get("units_x")), _safe_int(u0.get("units_y"))
+                        else:
+                            ux, uy = None, None
+                        if ux is not None and uy is not None:
                             mk0 = env.observe()[4]
                             for dy, dx in DIRS:
                                 ty, tx = uy + dy, ux + dx
@@ -850,6 +971,10 @@ def extract_game_transitions(
                                     break
                     if dst is None:
                         desyncs += 1
+                        stop_reason = "desync_Unload_src"
+                        if desyncs >= max_desyncs_per_game:
+                            turn_ok = False
+                            break
                         continue
                     ok = record_and_step(dst[0] * bw + dst[1], turn_idx, side)
                     if ok and env.phase == 2:
@@ -859,6 +984,7 @@ def extract_game_transitions(
                     env = snap
                     del records[rec_before:]
                     desyncs += 1
+                    stop_reason = "desync_Unload_move"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -873,8 +999,11 @@ def extract_game_transitions(
                     if not isinstance(u_out, dict):
                         ok = False
                         break
-                    ux, uy = int(u_out["units_x"]), int(u_out["units_y"])
-                    u_out_id = int(u_out["units_id"]) if u_out.get("units_id") is not None else None
+                    ux, uy = _safe_int(u_out.get("units_x")), _safe_int(u_out.get("units_y"))
+                    if ux is None or uy is None:
+                        ok = False
+                        break
+                    u_out_id = _safe_int(u_out.get("units_id"))
                     d_idx = DELTA_TO_DIR.get((uy - dst[0], ux - dst[1]))
                     if d_idx is None:
                         ok = False
@@ -885,7 +1014,6 @@ def extract_game_transitions(
                         cargo_list.pop(slot)
                     base = OFF_UNLOAD0_BASE if slot == 0 else OFF_UNLOAD1_BASE
                     if not record_and_step(ot + base + d_idx, turn_idx, side):
-                        # Try the alternate slot if cargo order wasn't tracked from Turn 1
                         alt_base = OFF_UNLOAD1_BASE if slot == 0 else OFF_UNLOAD0_BASE
                         if not record_and_step(ot + alt_base + d_idx, turn_idx, side):
                             ok = False
@@ -893,7 +1021,6 @@ def extract_game_transitions(
                     if u_out_id is not None:
                         unit_pos[u_out_id] = (uy, ux)
 
-                # If 2nd cargo remains and player stopped unloading, emit WAIT
                 if ok and not env.game_over and env.phase == 3:
                     ok = record_and_step(ot + OFF_WAIT, turn_idx, side)
 
@@ -901,6 +1028,7 @@ def extract_game_transitions(
                     env = snap
                     del records[rec_before:]
                     desyncs += 1
+                    stop_reason = "desync_Unload_order"
                     if desyncs >= max_desyncs_per_game:
                         turn_ok = False
                         break
@@ -911,8 +1039,8 @@ def extract_game_transitions(
             break
 
     if last_clean_day < min_clean_days or len(records) < 30:
-        return [], (bh, bw), f"short_clean_prefix:day={last_clean_day}"
-    return records, (bh, bw), "ok"
+        return [], (bh, bw), f"short_clean_prefix:day={last_clean_day}", stop_reason
+    return records, (bh, bw), "ok", stop_reason
 
 
 # ---------------------------------------------------------------------------
@@ -971,7 +1099,14 @@ def main() -> None:
     if not manifest_path.exists():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
-    rows = [json.loads(l) for l in manifest_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    raw_rows = [json.loads(l) for l in manifest_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    seen_gids = set()
+    rows = []
+    for r in raw_rows:
+        gid = int(r.get("game_id", 0))
+        if gid > 0 and gid not in seen_gids:
+            seen_gids.add(gid)
+            rows.append(r)
     if args.max_games > 0:
         rows = rows[: args.max_games]
 
@@ -982,7 +1117,7 @@ def main() -> None:
 
     maps_by_id = load_all_valid_maps()
     print(
-        f"[INIT] Loaded {len(rows):,} manifest games ({len(val_indices)} val) | "
+        f"[INIT] Loaded {len(rows):,} unique manifest games ({len(val_indices)} val) | "
         f"{len(maps_by_id):,} cached maps | aw_sim gfeat={GLOBAL_FEAT_DIM}",
         flush=True,
     )
@@ -992,6 +1127,7 @@ def main() -> None:
     shard_meta: Dict[str, List[dict]] = {"train": [], "val": []}
     phase_counts = Counter()
     status_counts = Counter()
+    stop_counts = Counter()
     games_ok = 0
     total_samples = 0
     t0 = time.monotonic()
@@ -1007,7 +1143,7 @@ def main() -> None:
             continue
 
         try:
-            recs, bucket, status = extract_game_transitions(
+            recs, bucket, status, stop_reason = extract_game_transitions(
                 manifest_row=row,
                 replay_path=rpath,
                 map_entry=maps_by_id[mid],
@@ -1017,10 +1153,14 @@ def main() -> None:
                 min_clean_days=args.min_clean_days,
             )
         except Exception as exc:
-            status_counts[f"err:{type(exc).__name__}"] += 1
+            key = f"err:{type(exc).__name__}"
+            status_counts[key] += 1
+            if status_counts[key] <= 2:
+                print(f"  [WARN] game {row.get('game_id')} failed with {type(exc).__name__}: {exc}", flush=True)
             continue
 
         status_counts[status] += 1
+        stop_counts[stop_reason] += 1
         if not recs:
             continue
 
@@ -1047,7 +1187,6 @@ def main() -> None:
                 flush=True,
             )
 
-    # Flush remaining partial buffers
     for (split, bucket), rem in buffers.items():
         if rem:
             s_idx = shard_counters[(split, bucket)]
@@ -1061,6 +1200,7 @@ def main() -> None:
         "total_bytes": total_bytes,
         "phase_counts": {str(k): v for k, v in sorted(phase_counts.items())},
         "status_counts": dict(status_counts),
+        "stop_counts": dict(stop_counts),
         "train_shards": shard_meta["train"],
         "val_shards": shard_meta["val"],
     }
@@ -1068,6 +1208,8 @@ def main() -> None:
 
     print(f"\n[DONE] Built BC dataset in {out_dir}", flush=True)
     print(f"       Games kept: {games_ok}/{len(rows)} | Total samples: {total_samples:,}", flush=True)
+    print(f"       Status breakdown: {dict(status_counts.most_common(8))}", flush=True)
+    print(f"       Stop reasons: {dict(stop_counts.most_common(8))}", flush=True)
     print(f"       Phase breakdown: {dict(sorted(phase_counts.items()))}", flush=True)
     print(f"       Disk size: {total_bytes/1e6:.1f} MB across {len(shard_meta['train'])} train + {len(shard_meta['val'])} val shards", flush=True)
 
